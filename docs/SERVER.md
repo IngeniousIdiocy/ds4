@@ -77,6 +77,23 @@ on an M3 Ultra.
 GLM tool-call arguments are typed by the tool's schema, so arrays, objects,
 numbers and booleans come back as JSON values rather than strings.
 
+### Tool choice
+
+For GLM, `/v1/chat/completions` enforces `tool_choice`. `"auto"` leaves the
+choice to the model and `"none"` turns tools off. `"required"` makes the reply
+a call to one of the declared tools, and
+`{"type":"function","function":{"name":"X"}}` makes it a call to `X`. After any
+reasoning, the reply is held to optional whitespace, `<tool_call>` and an
+allowed tool name. The arguments are left to the model; they are not held to
+the tool's schema. No instruction is added to the prompt. A forced call wins
+over `response_format`. `"required"` or a named function without tools, a
+name that is not among the tools, and a function object without a name are
+rejected with a 400. Other values are treated as `"auto"`. For DeepSeek,
+`tool_choice` other than `"none"` is not enforced.
+
+A GLM turn ends after its first complete tool call, so a reply carries at most
+one call; `parallel_tool_calls: false` is always met.
+
 ## Multiple sessions
 
 ```sh

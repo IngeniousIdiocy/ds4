@@ -819,6 +819,11 @@ typedef struct {
     char *raw_body;
     char *prompt_text;
     char *response_schema; /* response_format: the JSON schema the reply must satisfy */
+    /* tool_choice "required" or a named function (GLM): the reply must open
+     * with a call to one of the allowed tools.  tool_choice_name is set for
+     * a named function, NULL for "required". */
+    bool tool_choice_forced;
+    char *tool_choice_name;
     tool_schema_orders tool_orders;
     int max_tokens;
     int top_k;
@@ -1026,6 +1031,7 @@ static void request_free(request *r) {
     free(r->raw_body);
     free(r->prompt_text);
     free(r->response_schema);
+    free(r->tool_choice_name);
     stop_list_clear(&r->responses_live_call_ids);
     free(r->responses_live_call_ids.v);
     free(r->responses_live_suffix_text);
@@ -3854,6 +3860,9 @@ static void anthropic_prepare_live_continuation(request *r,
  * prompt plus the small amount of protocol state needed to translate the reply. */
 static bool parse_response_format(const char **p, char **schema_out,
                                   char *err, size_t errlen);
+static bool parse_tool_choice(const char **p, bool *none, request *r,
+                              char *err, size_t errlen);
+static bool tool_choice_validate(request *r, char *err, size_t errlen);
 
 static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int def_tokens,
                                int ctx_size, request *r, char *err, size_t errlen) {
@@ -3901,18 +3910,9 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 goto bad_with_err;
             }
         } else if (!strcmp(key, "tool_choice")) {
-            json_ws(&p);
-            if (*p == '"') {
-                char *choice = NULL;
-                if (!json_string(&p, &choice)) {
-                    free(key);
-                    goto bad;
-                }
-                tool_choice_none = !strcmp(choice, "none");
-                free(choice);
-            } else if (!json_skip_value(&p)) {
+            if (!parse_tool_choice(&p, &tool_choice_none, r, err, errlen)) {
                 free(key);
-                goto bad;
+                goto bad_with_err;
             }
         } else if (!strcmp(key, "model")) {
             if (!json_string_replace(&p, &r->model)) {
@@ -4024,6 +4024,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
         return false;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
+    if (!tool_choice_validate(r, err, errlen)) goto bad_with_err;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
@@ -6571,6 +6572,84 @@ static bool parse_response_format(const char **p, char **schema_out,
                  "json_object, or json_schema with json_schema.schema");
     }
     return ok;
+}
+
+/* OpenAI tool_choice.  "none" turns tools off; "required" and a named
+ * function {"type":"function","function":{"name":...}} force a tool call.
+ * "auto", other strings and other objects leave the choice to the model, as
+ * before this was enforced.  For GLM a function object without a name is
+ * refused; DeepSeek tolerates it as before. */
+static bool parse_tool_choice(const char **p, bool *none, request *r,
+                              char *err, size_t errlen) {
+    char *raw = NULL;
+    if (!json_raw_value(p, &raw)) {
+        snprintf(err, errlen, "invalid JSON request");
+        return false;
+    }
+    *none = false;
+    r->tool_choice_forced = false;
+    free(r->tool_choice_name);
+    r->tool_choice_name = NULL;
+    bool ok = true;
+    if (raw[0] == '"') {
+        const char *q = raw;
+        char *choice = NULL;
+        if (json_string(&q, &choice)) {
+            *none = !strcmp(choice, "none");
+            r->tool_choice_forced = !strcmp(choice, "required");
+        }
+        free(choice);
+    } else {
+        json_args c = {0};
+        if (json_args_parse(raw, &c)) {
+            const json_arg *type = jsv_get(&c, "type");
+            const json_arg *fn = jsv_get(&c, "function");
+            if (type && type->is_string && !strcmp(type->value, "function")) {
+                json_args f = {0};
+                if (fn && !fn->is_string && json_args_parse(fn->value, &f)) {
+                    const json_arg *name = jsv_get(&f, "name");
+                    if (name && name->is_string && name->value[0]) {
+                        r->tool_choice_forced = true;
+                        r->tool_choice_name = xstrdup(name->value);
+                    }
+                    json_args_free(&f);
+                }
+                if (!r->tool_choice_forced && r->model_syntax == SERVER_MODEL_SYNTAX_GLM) {
+                    snprintf(err, errlen, "tool_choice of type function needs function.name");
+                    ok = false;
+                }
+            }
+            json_args_free(&c);
+        }
+    }
+    free(raw);
+    return ok;
+}
+
+/* A forced tool_choice needs tools, and a named one a tool of that name.  It
+ * is enforced for GLM only; for DeepSeek it stays a hint the model may
+ * ignore, as before. */
+static bool tool_choice_validate(request *r, char *err, size_t errlen) {
+    if (!r->tool_choice_forced) return true;
+    if (r->model_syntax != SERVER_MODEL_SYNTAX_GLM) {
+        r->tool_choice_forced = false;
+        free(r->tool_choice_name);
+        r->tool_choice_name = NULL;
+        return true;
+    }
+    if (!r->has_tools) {
+        snprintf(err, errlen, "tool_choice %s needs tools",
+                 r->tool_choice_name ? "naming a function" : "\"required\"");
+        return false;
+    }
+    if (!r->tool_choice_name) return true;
+    for (int i = 0; i < r->tool_orders.len; i++) {
+        if (r->tool_orders.v[i].name &&
+            !strcmp(r->tool_orders.v[i].name, r->tool_choice_name)) return true;
+    }
+    snprintf(err, errlen, "tool_choice names function \"%.80s\", which is not in tools",
+             r->tool_choice_name);
+    return false;
 }
 
 static bool parse_glm_generated_message_ex(const char *text,
@@ -13250,15 +13329,68 @@ static void *decode_worker_main(void *arg) {
  * shorter than the full prompt, we prefill to that boundary, store it, and
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
-/* Whether `piece` may follow `content` in a reply held to r->response_schema.
- * With tools on offer the reply may be a tool call instead, which the tool
- * parser owns from its opening marker on. */
+/* Whitespace as the GLM tool parser skips it, at most JSV_MAX_WS bytes. */
+static bool forced_tool_ws(const char **pp) {
+    const char *p = *pp;
+    while (isspace((unsigned char)*p)) p++;
+    if (p - *pp > JSV_MAX_WS) return false;
+    *pp = p;
+    return true;
+}
+
+/* A reply under a forced tool_choice (GLM): optional whitespace, <tool_call>,
+ * a tool name the request allows (the named one, or any declared tool for
+ * "required"), optional whitespace and the "<" that opens <arg_key> or
+ * </tool_call>.  The GLM parser reads the name as everything between the
+ * marker and that "<", trimmed, so this is exactly the set of names it will
+ * report.  JSV_COMPLETE once that "<" is written: the tool parser owns the
+ * rest.  JSV_PARTIAL while the text can still become such a call. */
+static jsv_status forced_tool_check(const request *r, const char *text) {
+    static const char marker[] = "<tool_call>";
+    const size_t m = sizeof(marker) - 1;
+    const char *p = text;
+    if (!forced_tool_ws(&p)) return JSV_INVALID;
+    const size_t avail = strlen(p);
+    if (strncmp(p, marker, avail < m ? avail : m)) return JSV_INVALID;
+    if (avail < m) return JSV_PARTIAL;
+    p += m;
+    if (!forced_tool_ws(&p)) return JSV_INVALID;
+    const char *name = p;
+    while (*p && *p != '<' && !isspace((unsigned char)*p)) p++;
+    const size_t n = (size_t)(p - name);
+    bool prefix = false, exact = false;
+    for (int i = 0; i < r->tool_orders.len; i++) {
+        const char *allowed = r->tool_orders.v[i].name;
+        if (!allowed) continue;
+        if (r->tool_choice_name && strcmp(allowed, r->tool_choice_name)) continue;
+        if (strncmp(allowed, name, n)) continue;
+        prefix = true;
+        if (allowed[n] == '\0') exact = true;
+    }
+    if (!*p) return prefix ? JSV_PARTIAL : JSV_INVALID;
+    if (!exact) return JSV_INVALID;
+    if (!forced_tool_ws(&p)) return JSV_INVALID;
+    if (!*p) return JSV_PARTIAL;
+    return *p == '<' ? JSV_COMPLETE : JSV_INVALID;
+}
+
+/* Whether `piece` may follow `content` in a held reply.  A forced
+ * tool_choice holds the reply to forced_tool_check() and wins over
+ * response_format; otherwise the reply is held to r->response_schema, and
+ * with tools on offer it may be a tool call instead, which the tool parser
+ * owns from its opening marker on. */
 static bool response_piece_fits(const request *r, const char *content,
                                 const char *piece, size_t piece_len,
                                 jsv_status *status, bool *open_number) {
     buf next = {0};
     buf_puts(&next, content);
     buf_append(&next, piece, piece_len);
+    if (r->tool_choice_forced) {
+        *status = forced_tool_check(r, next.ptr ? next.ptr : "");
+        *open_number = false;
+        buf_free(&next);
+        return *status != JSV_INVALID;
+    }
     *status = json_schema_check(r->response_schema, next.ptr ? next.ptr : "", open_number);
     bool fits = *status != JSV_INVALID;
     if (!fits && r->has_tools) {
@@ -13286,13 +13418,14 @@ static int token_logit_desc(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-/* Pick the next token of a reply held to r->response_schema.  The request's
- * own sampler proposes; a token that would break the schema has its logit
+/* Pick the next token of a held reply (response_piece_fits).  The request's
+ * own sampler proposes; a token that would break the rule has its logit
  * removed and the sampler draws again.  When it keeps proposing text the
- * schema forbids, the likeliest token that fits is taken instead.  A stop
- * token fits once the reply is complete.  *closes is set when the chosen
- * token completes the reply, so the caller can end the turn without waiting
- * for the model to stop.  Returns -1 when no token fits. */
+ * rule forbids, the likeliest token that fits is taken instead.  A stop
+ * token fits once a response_format reply is complete, and never while a
+ * forced tool call is still opening.  *closes is set when the chosen token
+ * completes a response_format reply, so the caller can end the turn without
+ * waiting for the model to stop.  Returns -1 when no token fits. */
 static int response_format_sample(server *s, server_slot *slot, const request *r,
                                   const char *content, float temperature,
                                   int top_k, float top_p, float min_p,
@@ -13303,7 +13436,7 @@ static int response_format_sample(server *s, server_slot *slot, const request *r
     int token = -1;
     *closes = false;
     if (ds4_session_copy_logits(slot->session, logits, n_vocab) != n_vocab) goto done;
-    const bool complete =
+    const bool complete = !r->tool_choice_forced &&
         json_schema_check(r->response_schema, content, NULL) == JSV_COMPLETE;
     for (int tries = 0;; tries++) {
         int cand;
@@ -13336,7 +13469,8 @@ static int response_format_sample(server *s, server_slot *slot, const request *r
                    response_piece_fits(r, content, piece, piece_len,
                                        &status, &open_number);
             free(piece);
-            if (fits) *closes = status == JSV_COMPLETE && !open_number;
+            if (fits) *closes = !r->tool_choice_forced &&
+                                status == JSV_COMPLETE && !open_number;
         }
         if (fits) {
             token = cand;
@@ -13911,6 +14045,16 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
+        /* response_format holds the whole reply after the reasoning; a forced
+         * tool_choice holds it only until the call's name is written, and
+         * then the request is back on the ordinary path. */
+        const char *reply = text.ptr ? text.ptr : "";
+        const char *think_end = find_last_substr(reply, "</think>");
+        if (think_end) reply = think_end + 8;
+        const bool forced_open = j->req.tool_choice_forced && !thinking.inside &&
+                                 forced_tool_check(&j->req, reply) != JSV_COMPLETE;
+        const bool held_reply = forced_open ||
+            (j->req.response_schema && !j->req.tool_choice_forced && !thinking.inside);
         /* One chain step is select + eval as a single critical section: the
          * staged step must be committed or dropped before another request can
          * touch the GPU. */
@@ -13932,12 +14076,8 @@ decode_again:
                 break;
             }
             chain_pending = true;
-        } else if (j->req.response_schema && !thinking.inside) {
-            /* The reply is what follows the reasoning. */
-            const char *content = text.ptr ? text.ptr : "";
-            const char *think_end = find_last_substr(content, "</think>");
-            if (think_end) content = think_end + 8;
-            token = response_format_sample(s, slot, &j->req, content,
+        } else if (held_reply) {
+            token = response_format_sample(s, slot, &j->req, reply,
                                            temperature, top_k, top_p, min_p,
                                            &rng, &response_closes);
         } else {
@@ -13949,8 +14089,9 @@ decode_again:
         }
         if (token < 0) {
             finish = "error";
-            snprintf(err, sizeof(err), j->req.response_schema ?
-                     "no token fits the response_format schema" :
+            snprintf(err, sizeof(err), forced_open ?
+                     "no token fits the forced tool_choice" :
+                     held_reply ? "no token fits the response_format schema" :
                      "failed to select a non-EOS token");
             break;
         }
@@ -14031,7 +14172,8 @@ decode_again:
             } else {
                 ntok = ds4_session_eval_speculative(
                     slot->session, token,
-                    j->req.response_schema ? 1 : max_tokens - completion,
+                    j->req.response_schema || forced_open ?
+                        1 : max_tokens - completion,
                     eos_token, temperature, top_k, top_p, min_p, &rng,
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
@@ -19471,6 +19613,120 @@ static void test_response_piece_fits_tool_call(void) {
     request_free(&r);
 }
 
+/* tool_choice: "required", a named function, and what is refused. */
+static void test_parse_tool_choice(void) {
+    char err[160] = {0};
+    request r;
+    request_init(&r, REQ_CHAT, 16);
+    r.model_syntax = SERVER_MODEL_SYNTAX_GLM;
+    bool none = true;
+    const char *p = "\"required\"";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!none && r.tool_choice_forced && !r.tool_choice_name);
+    p = "{\"type\":\"function\",\"function\":{\"name\":\"Report\"}}";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(r.tool_choice_forced && r.tool_choice_name &&
+                !strcmp(r.tool_choice_name, "Report"));
+    p = "\"none\"";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(none && !r.tool_choice_forced && !r.tool_choice_name);
+    /* "auto", unknown strings and other objects leave the model free. */
+    p = "\"auto\"";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!none && !r.tool_choice_forced);
+    p = "\"whatever\"";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!none && !r.tool_choice_forced);
+    p = "{\"type\":\"auto\"}";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!r.tool_choice_forced);
+    p = "{\"type\":\"function\",\"function\":{}}";
+    TEST_ASSERT(!parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "function.name") != NULL);
+
+    /* Validation: tools needed, a named tool must be declared. */
+    p = "\"required\"";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!tool_choice_validate(&r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "needs tools") != NULL);
+    tool_schema_orders_add_json(&r.tool_orders,
+        "{\"name\":\"Report\",\"parameters\":{\"type\":\"object\"}}");
+    r.has_tools = true;
+    TEST_ASSERT(tool_choice_validate(&r, err, sizeof(err)));
+    p = "{\"type\":\"function\",\"function\":{\"name\":\"Missing\"}}";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!tool_choice_validate(&r, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "\"Missing\", which is not in tools") != NULL);
+    p = "{\"type\":\"function\",\"function\":{\"name\":\"Report\"}}";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(tool_choice_validate(&r, err, sizeof(err)));
+    TEST_ASSERT(r.tool_choice_forced);
+    /* DeepSeek keeps tool_choice as a hint: nothing forced, nothing refused. */
+    r.model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK;
+    p = "{\"type\":\"function\",\"function\":{\"name\":\"Missing\"}}";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(tool_choice_validate(&r, err, sizeof(err)));
+    TEST_ASSERT(!r.tool_choice_forced && !r.tool_choice_name);
+    p = "{\"type\":\"function\"}";
+    TEST_ASSERT(parse_tool_choice(&p, &none, &r, err, sizeof(err)));
+    TEST_ASSERT(!r.tool_choice_forced);
+    request_free(&r);
+}
+
+/* A forced tool call: whitespace, <tool_call>, an allowed name, "<". */
+static void test_forced_tool_check(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 16);
+    r.model_syntax = SERVER_MODEL_SYNTAX_GLM;
+    r.has_tools = true;
+    r.tool_choice_forced = true; /* "required" */
+    tool_schema_orders_add_json(&r.tool_orders, "{\"name\":\"get\"}");
+    tool_schema_orders_add_json(&r.tool_orders, "{\"name\":\"get_weather\"}");
+#define FORCED(text, want) TEST_ASSERT(forced_tool_check(&r, (text)) == (want))
+    FORCED("", JSV_PARTIAL);
+    FORCED("\n\n", JSV_PARTIAL);
+    FORCED("\n<tool", JSV_PARTIAL);
+    FORCED("<tool_call>", JSV_PARTIAL);
+    FORCED("<tool_call>ge", JSV_PARTIAL);
+    FORCED("<tool_call>get", JSV_PARTIAL);      /* get, or get_weather */
+    FORCED("<tool_call>get<", JSV_COMPLETE);
+    FORCED("<tool_call>get_", JSV_PARTIAL);
+    FORCED("<tool_call>get_weather<arg_key>", JSV_COMPLETE);
+    FORCED("<tool_call> get_weather \n</tool_call>", JSV_COMPLETE);
+    FORCED("<tool_call>get<arg_key>x</arg_key>anything", JSV_COMPLETE);
+    FORCED("<tool_call>get ", JSV_PARTIAL);
+    FORCED("<tool_call>get x", JSV_INVALID);    /* the parser would read "get x" */
+    FORCED("<tool_call>gex", JSV_INVALID);      /* refused at the first wrong byte */
+    FORCED("<tool_call>get_x", JSV_INVALID);
+    FORCED("<tool_call><", JSV_INVALID);        /* no name */
+    FORCED("{", JSV_INVALID);                   /* JSON content */
+    FORCED("Sure", JSV_INVALID);
+    FORCED("<think>", JSV_INVALID);
+    FORCED("ok <tool_call>get<", JSV_INVALID);
+    /* Named: only that tool, even where another name is a prefix of it. */
+    r.tool_choice_name = xstrdup("get_weather");
+    FORCED("<tool_call>get", JSV_PARTIAL);
+    FORCED("<tool_call>get<", JSV_INVALID);
+    FORCED("<tool_call>get_wx", JSV_INVALID);
+    FORCED("<tool_call>get_weather<", JSV_COMPLETE);
+    /* Whitespace before the marker is bounded. */
+    buf ws = {0};
+    for (int i = 0; i <= JSV_MAX_WS; i++) buf_putc(&ws, '\n');
+    FORCED(ws.ptr, JSV_INVALID);
+    buf_free(&ws);
+#undef FORCED
+
+    /* A forced call wins over response_format: JSON content is refused. */
+    r.response_schema = xstrdup("{\"type\":\"object\"}");
+    jsv_status st;
+    bool open;
+    TEST_ASSERT(!response_piece_fits(&r, "", "{\"a\"", 4, &st, &open));
+    TEST_ASSERT(response_piece_fits(&r, "\n", "<tool_call>", 11, &st, &open));
+    TEST_ASSERT(response_piece_fits(&r, "<tool_call>get_weather", "<arg_key>", 9, &st, &open));
+    TEST_ASSERT(st == JSV_COMPLETE);
+    request_free(&r);
+}
+
 static void test_dsml_parser_recovers_loose_nested_parameters(void) {
     const char *generated =
         "review done\n\n"
@@ -23121,6 +23377,8 @@ static void ds4_server_unit_tests_run(void) {
     test_json_schema_check();
     test_parse_response_format();
     test_response_piece_fits_tool_call();
+    test_parse_tool_choice();
+    test_forced_tool_check();
     test_dsml_parser_recovers_loose_nested_parameters();
     test_dsml_repair_produces_parseable_calls();
     test_tool_parse_failure_returns_recoverable_finish();
