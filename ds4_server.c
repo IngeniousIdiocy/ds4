@@ -5574,6 +5574,15 @@ static void json_escape_n(buf *b, const char *s, size_t n) {
     free(tmp);
 }
 
+/* Reply text in a non-streaming response body.  A reply cut by max_tokens can
+ * end inside a multi-byte UTF-8 character; those bytes are not valid JSON
+ * text, so the body leaves them out.  Only the body: the session's tokens and
+ * the visible text remembered for cache reuse keep them. */
+static void json_escape_reply(buf *b, const char *s) {
+    s = s ? s : "";
+    json_escape_n(b, s, utf8_stream_safe_len(s, 0, strlen(s), false));
+}
+
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -9137,7 +9146,7 @@ static bool responses_final_response(int fd, bool enable_cors,
             "{\"id\":\"%s\",\"type\":\"reasoning\",\"status\":\"%s\","
             "\"summary\":[{\"type\":\"summary_text\",\"text\":",
             reasoning_id, item_status);
-        json_escape(&b, reasoning);
+        json_escape_reply(&b, reasoning);
         buf_puts(&b, "}]}");
         wrote = true;
     }
@@ -9147,7 +9156,7 @@ static bool responses_final_response(int fd, bool enable_cors,
             "{\"id\":\"%s\",\"type\":\"message\",\"status\":\"%s\","
             "\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
             message_id, item_status);
-        json_escape(&b, text);
+        json_escape_reply(&b, text);
         buf_puts(&b, ",\"annotations\":[]}]}");
         wrote = true;
     }
@@ -9180,10 +9189,10 @@ static bool final_response(int fd, bool enable_cors,
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
         buf_puts(&b, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        json_escape(&b, text ? text : "");
+        json_escape_reply(&b, text);
         if (reasoning && reasoning[0]) {
             buf_puts(&b, ",\"reasoning_content\":");
-            json_escape(&b, reasoning);
+            json_escape_reply(&b, reasoning);
         }
         if (calls && calls->len) {
             buf_puts(&b, ",\"tool_calls\":");
@@ -9198,7 +9207,7 @@ static bool final_response(int fd, bool enable_cors,
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
         buf_puts(&b, ",\"choices\":[{\"text\":");
-        json_escape(&b, text);
+        json_escape_reply(&b, text);
         buf_puts(&b, ",\"index\":0,\"finish_reason\":");
         json_escape(&b, finish);
         buf_puts(&b, "}],\"usage\":");
@@ -9232,7 +9241,7 @@ static void append_anthropic_tool_use(buf *b, const tool_call *tc, const char *i
 
 static void append_anthropic_thinking(buf *b, const char *reasoning, const char *signature) {
     buf_puts(b, "{\"type\":\"thinking\",\"thinking\":");
-    json_escape(b, reasoning ? reasoning : "");
+    json_escape_reply(b, reasoning);
     buf_puts(b, ",\"signature\":");
     json_escape(b, signature ? signature : "");
     buf_putc(b, '}');
@@ -9251,7 +9260,7 @@ static void append_anthropic_content(buf *b, const char *text, const char *reaso
     if (text && text[0]) {
         if (wrote) buf_putc(b, ',');
         buf_puts(b, "{\"type\":\"text\",\"text\":");
-        json_escape(b, text);
+        json_escape_reply(b, text);
         buf_putc(b, '}');
         wrote = true;
         wrote_after_thinking = true;
@@ -17740,6 +17749,62 @@ static void test_anthropic_tool_stream_sends_live_tool_use(void) {
     close(sv[1]);
 }
 
+/* Strict UTF-8 check for test bodies (no overlongs, surrogates or > U+10FFFF). */
+static bool test_utf8_valid(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        const int n = utf8_expected_len(*p);
+        if (n == 1 && *p >= 0x80) return false;
+        for (int i = 1; i < n; i++) {
+            if ((p[i] & 0xc0) != 0x80) return false;
+        }
+        if ((p[0] == 0xe0 && p[1] < 0xa0) || (p[0] == 0xed && p[1] >= 0xa0) ||
+            (p[0] == 0xf0 && p[1] < 0x90) || (p[0] == 0xf4 && p[1] >= 0x90)) return false;
+        p += n;
+    }
+    return true;
+}
+
+/* A reply cut by max_tokens inside a four-byte character: every non-streaming
+ * body drops the partial bytes from content and reasoning and keeps complete
+ * characters. */
+static void test_final_responses_drop_partial_utf8(void) {
+    const char *hammer = "\xf0\x9f\x9b\xa0"; /* U+1F6E0 */
+    for (int cut = 1; cut <= 4; cut++) {
+        char text[16], reasoning[24];
+        snprintf(text, sizeof(text), "ok %.*s", cut, hammer);
+        snprintf(reasoning, sizeof(reasoning), "think %.*s", cut, hammer);
+        const char *want_text = cut == 4 ? "\"ok \xf0\x9f\x9b\xa0\"" : "\"ok \"";
+        const char *want_reasoning = cut == 4 ? "\"think \xf0\x9f\x9b\xa0\"" : "\"think \"";
+        for (int api = 0; api < 4; api++) {
+            request r;
+            request_init(&r, api == 1 ? REQ_COMPLETION : REQ_CHAT, 16);
+            if (api == 2) {
+                r.api = API_RESPONSES;
+                r.reasoning_summary_emit = true;
+            }
+            if (api == 3) r.api = API_ANTHROPIC;
+            int sv[2];
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            bool ok = api == 2 ?
+                responses_final_response(sv[0], false, &r, "id", text, reasoning, NULL, "length", 5, 4) :
+                api == 3 ?
+                anthropic_final_response(sv[0], false, &r, "id", text, reasoning, NULL, "length", 5, 4) :
+                final_response(sv[0], false, &r, "id", text, reasoning, NULL, "length", 5, 4);
+            TEST_ASSERT(ok);
+            shutdown(sv[0], SHUT_WR);
+            char *out = read_socket_text(sv[1]);
+            TEST_ASSERT(out && test_utf8_valid(out));
+            TEST_ASSERT(out && strstr(out, want_text) != NULL);
+            if (api != 1) TEST_ASSERT(out && strstr(out, want_reasoning) != NULL);
+            free(out);
+            close(sv[0]);
+            close(sv[1]);
+            request_free(&r);
+        }
+    }
+}
+
 static void test_anthropic_usage_reports_cache_details(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -23353,6 +23418,7 @@ static void ds4_server_unit_tests_run(void) {
     test_anthropic_stream_routes_immediate_second_think_block();
     test_anthropic_stream_holds_only_partial_think_prefix();
     test_anthropic_usage_reports_cache_details();
+    test_final_responses_drop_partial_utf8();
     test_anthropic_tool_stream_sends_live_tool_use();
     test_openai_tool_stream_sends_incremental_text();
     test_openai_stream_legacy_guard_reroutes_second_reasoning_pass();
