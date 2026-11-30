@@ -49,6 +49,34 @@ Max only with sufficient context; otherwise it falls back to normal thinking.
 `xhigh` maps to normal thinking, not Think Max. Use `think:false`, a disabled
 thinking object, or a non-thinking model alias for direct answers.
 
+### Structured output
+
+`/v1/chat/completions` honours `response_format`. Type `text` leaves the reply
+free, `json_object` asks for any JSON object, and `json_schema` asks for JSON
+matching `json_schema.schema`. Any other type is rejected with a 400. Responses
+and Anthropic requests do not take it.
+
+The reply is held to the schema during sampling: a token that would break it
+is refused and another is drawn, so the reply always parses and validates, and
+the turn ends as soon as the JSON value closes. The schema is also given to the
+model in a system message. With thinking on, the reasoning is free and the
+constraint starts after it. When the request also has tools, the model may
+still answer with a tool call instead.
+
+Enforced keywords: `type`, `properties`, `required`, `additionalProperties`,
+`items`, `enum`, `const`, `anyOf`, `oneOf` (treated as `anyOf`), `allOf` with a
+single branch, and local `$ref`. An object that lists properties accepts only
+those unless `additionalProperties` says otherwise. Lengths, ranges, `pattern`
+and `format` are not enforced. `max_tokens` can still cut a reply short, with
+`finish_reason` `"length"`.
+
+These requests decode one sampled token at a time, without chain decode or
+DFlash: about 40.2 t/s against 41.5 t/s for a plain request at short context
+on an M3 Ultra.
+
+GLM tool-call arguments are typed by the tool's schema, so arrays, objects,
+numbers and booleans come back as JSON values rather than strings.
+
 ## Multiple sessions
 
 ```sh

@@ -818,6 +818,7 @@ typedef struct {
     stop_list stops;
     char *raw_body;
     char *prompt_text;
+    char *response_schema; /* response_format: the JSON schema the reply must satisfy */
     tool_schema_orders tool_orders;
     int max_tokens;
     int top_k;
@@ -1024,6 +1025,7 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->response_schema);
     stop_list_clear(&r->responses_live_call_ids);
     free(r->responses_live_call_ids.v);
     free(r->responses_live_suffix_text);
@@ -3850,6 +3852,9 @@ static void anthropic_prepare_live_continuation(request *r,
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
  * prompt plus the small amount of protocol state needed to translate the reply. */
+static bool parse_response_format(const char **p, char **schema_out,
+                                  char *err, size_t errlen);
+
 static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int def_tokens,
                                int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
@@ -3889,6 +3894,11 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
+            }
+        } else if (!strcmp(key, "response_format")) {
+            if (!parse_response_format(&p, &r->response_schema, err, errlen)) {
+                free(key);
+                goto bad_with_err;
             }
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
@@ -4018,6 +4028,21 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    if (r->response_schema) {
+        /* The sampler holds the reply to the schema; the model still has to
+         * be told what it is.  System messages render ahead of the
+         * conversation, so this one keeps the prompt prefix stable. */
+        chat_msg msg = {0};
+        buf text = {0};
+        buf_puts(&text, r->has_tools ?
+                 "When you answer instead of calling a tool, reply with JSON "
+                 "that matches this JSON schema, and nothing else:\n" :
+                 "Reply with JSON that matches this JSON schema, and nothing else:\n");
+        buf_puts(&text, r->response_schema);
+        msg.role = xstrdup("system");
+        msg.content = buf_take(&text);
+        chat_msgs_push(&msgs, msg);
+    }
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
@@ -6047,12 +6072,14 @@ static void trim_const_span(const char **start, const char **end) {
 enum {
     JSON_KIND_STRING = 1, JSON_KIND_NUMBER = 2, JSON_KIND_BOOL = 4,
     JSON_KIND_NULL = 8, JSON_KIND_ARRAY = 16, JSON_KIND_OBJECT = 32,
-    JSON_KIND_ANY = 63,
+    JSON_KIND_INTEGER = 64, /* a number written without fraction or exponent */
+    JSON_KIND_ANY = 127,
 };
 
 static int json_kind_from_type_name(const char *name) {
     if (!strcmp(name, "string")) return JSON_KIND_STRING;
-    if (!strcmp(name, "number") || !strcmp(name, "integer")) return JSON_KIND_NUMBER;
+    if (!strcmp(name, "number")) return JSON_KIND_NUMBER | JSON_KIND_INTEGER;
+    if (!strcmp(name, "integer")) return JSON_KIND_INTEGER;
     if (!strcmp(name, "boolean")) return JSON_KIND_BOOL;
     if (!strcmp(name, "null")) return JSON_KIND_NULL;
     if (!strcmp(name, "array")) return JSON_KIND_ARRAY;
@@ -6094,7 +6121,7 @@ static int schema_json_kinds(const char *schema) {
         }
     }
     json_args_free(&keys);
-    return constrained ? kinds : JSON_KIND_ANY;
+    return constrained && kinds ? kinds : JSON_KIND_ANY;
 }
 
 static int tool_param_json_kinds(const tool_schema_orders *orders,
@@ -6107,26 +6134,31 @@ static int tool_param_json_kinds(const tool_schema_orders *orders,
     return JSON_KIND_ANY;
 }
 
-/* JSON's number grammar.  json_number() is strtod(), which also takes hex,
- * "inf" and leading zeros; a bare argument such as 007 must stay a string. */
-static bool json_strict_number(const char **p) {
+/* Scan JSON's number grammar at *p.  Returns 2 and moves past a complete
+ * number, 1 when the text ends inside one ("-", "1.", "2e") and 0 otherwise.
+ * json_number() is strtod(), which also takes hex, "inf" and leading zeros; a
+ * bare argument such as 007 must stay a string. */
+static int json_number_scan(const char **p, bool *integer) {
     const char *q = *p;
+    *integer = true;
     if (*q == '-') q++;
     if (*q == '0') q++;
     else if (isdigit((unsigned char)*q)) while (isdigit((unsigned char)*q)) q++;
-    else return false;
+    else return *q ? 0 : 1;
     if (*q == '.') {
-        if (!isdigit((unsigned char)*++q)) return false;
+        *integer = false;
+        if (!isdigit((unsigned char)*++q)) return *q ? 0 : 1;
         while (isdigit((unsigned char)*q)) q++;
     }
     if (*q == 'e' || *q == 'E') {
+        *integer = false;
         q++;
         if (*q == '+' || *q == '-') q++;
-        if (!isdigit((unsigned char)*q)) return false;
+        if (!isdigit((unsigned char)*q)) return *q ? 0 : 1;
         while (isdigit((unsigned char)*q)) q++;
     }
     *p = q;
-    return true;
+    return 2;
 }
 
 /* The kind of `s` when it is one complete non-string JSON value, else 0. */
@@ -6135,8 +6167,9 @@ static int json_value_kind(const char *s) {
     json_ws(&p);
     int kind;
     if (*p == '-' || isdigit((unsigned char)*p)) {
-        kind = JSON_KIND_NUMBER;
-        if (!json_strict_number(&p)) return 0;
+        bool integer = false;
+        if (json_number_scan(&p, &integer) != 2) return 0;
+        kind = integer ? JSON_KIND_INTEGER : JSON_KIND_NUMBER;
     } else {
         kind = *p == '{' ? JSON_KIND_OBJECT :
                *p == '[' ? JSON_KIND_ARRAY :
@@ -6146,6 +6179,398 @@ static int json_value_kind(const char *s) {
     }
     json_ws(&p);
     return *p == '\0' ? kind : 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * response_format: a reply held to a JSON schema
+ *
+ * json_schema_check() says whether a text already is JSON the schema accepts,
+ * can still grow into it, or cannot.  The decode loop asks it about the reply
+ * so far plus each token the sampler proposes and refuses the tokens that
+ * cannot, so the reply is valid by construction.  The check rereads the text
+ * from its start every time: a reply is a few kilobytes and a token costs tens
+ * of milliseconds, so there is no parser state to carry or to roll back.
+ *
+ * Enforced: type, properties, required, additionalProperties, items, enum,
+ * const, anyOf, oneOf (as anyOf), allOf with one branch, and local $ref.
+ * An object that lists properties takes only those unless additionalProperties
+ * says otherwise.  Lengths, ranges, patterns and formats are not enforced.
+ * ------------------------------------------------------------------------- */
+
+typedef enum { JSV_INVALID, JSV_PARTIAL, JSV_COMPLETE } jsv_status;
+
+typedef struct {
+    const char *root;  /* the whole schema, for $ref */
+    bool open_number;  /* the text ends in a number that more digits could extend */
+} jsv_ctx;
+
+#define JSV_MAX_DEPTH 64
+/* Longest whitespace run between JSON tokens.  A pretty-printer indents less
+ * than this; without a limit a model with nothing left to say can write
+ * newlines until max_tokens. */
+#define JSV_MAX_WS 64
+
+static bool jsv_ws(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r') p++;
+    if (p - *pp > JSV_MAX_WS) return false;
+    *pp = p;
+    return true;
+}
+
+static const json_arg *jsv_get(const json_args *a, const char *key) {
+    for (int i = 0; i < a->len; i++) {
+        if (!strcmp(a->v[i].key, key)) return &a->v[i];
+    }
+    return NULL;
+}
+
+/* The text at *pp must spell one of the literals. */
+static jsv_status jsv_one_of(jsv_ctx *c, const char **pp, char **lit, int n) {
+    const char *p = *pp;
+    const size_t avail = strlen(p);
+    size_t best = 0;
+    bool longer = false;
+    for (int i = 0; i < n; i++) {
+        const size_t len = strlen(lit[i]);
+        if (len > avail) longer = longer || !memcmp(p, lit[i], avail);
+        else if (len > best && !memcmp(p, lit[i], len)) best = len;
+    }
+    if (!best) return longer ? JSV_PARTIAL : JSV_INVALID;
+    if (longer) c->open_number = true; /* enum [1, 12] and the text is "1" */
+    *pp = p + best;
+    return JSV_COMPLETE;
+}
+
+/* A JSON string, from its opening quote. */
+static jsv_status jsv_string(const char **pp) {
+    for (const char *p = *pp + 1;; p++) {
+        const unsigned char ch = (unsigned char)*p;
+        if (!ch) return JSV_PARTIAL;
+        if (ch == '"') {
+            *pp = p + 1;
+            return JSV_COMPLETE;
+        }
+        if (ch < 0x20) return JSV_INVALID;
+        if (ch != '\\') continue;
+        if (!*++p) return JSV_PARTIAL;
+        if (*p == 'u') {
+            for (int i = 0; i < 4; i++) {
+                if (!*++p) return JSV_PARTIAL;
+                if (!isxdigit((unsigned char)*p)) return JSV_INVALID;
+            }
+        } else if (!strchr("\"\\/bfnrt", *p)) {
+            return JSV_INVALID;
+        }
+    }
+}
+
+/* The schema a local reference such as "#/$defs/Name" points at, or NULL. */
+static char *jsv_resolve_ref(const char *root, const char *ref) {
+    if (ref[0] != '#') return NULL;
+    char *cur = xstrdup(root);
+    for (const char *seg = ref + 1; cur && *seg == '/';) {
+        const size_t n = strcspn(++seg, "/");
+        char *name = xstrndup(seg, n);
+        char *next = NULL;
+        json_args a = {0};
+        if (json_args_parse(cur, &a)) {
+            const json_arg *v = jsv_get(&a, name);
+            if (v && !v->is_string) next = xstrdup(v->value);
+            json_args_free(&a);
+        }
+        free(name);
+        free(cur);
+        cur = next;
+        seg += n;
+    }
+    return cur;
+}
+
+/* The literals an "enum" array or a "const" value allows, each spelled the
+ * way this server writes JSON.  The reply has to use that spelling. */
+static char *jsv_literal(const json_arg *v) {
+    if (!v->is_string) return xstrdup(v->value);
+    buf b = {0};
+    json_escape(&b, v->value);
+    return buf_take(&b);
+}
+
+static int jsv_enum_literals(const char *array, char ***out) {
+    char **lit = NULL;
+    int n = 0;
+    const char *p = array + 1;
+    for (json_ws(&p); *p && *p != ']'; json_ws(&p)) {
+        json_arg v = {0};
+        v.is_string = *p == '"';
+        if (v.is_string ? !json_string(&p, &v.value) : !json_raw_value(&p, &v.value)) break;
+        if (!v.is_string) {
+            char *min = json_minify_raw_value(v.value);
+            free(v.value);
+            v.value = min;
+        }
+        lit = xrealloc(lit, (size_t)(n + 1) * sizeof(lit[0]));
+        lit[n++] = jsv_literal(&v);
+        free(v.value);
+        json_ws(&p);
+        if (*p == ',') p++;
+    }
+    *out = lit;
+    return n;
+}
+
+static jsv_status jsv_value(jsv_ctx *c, const char *schema, const char **pp, int depth);
+
+static jsv_status jsv_array(jsv_ctx *c, const json_args *sc, const char **pp, int depth) {
+    const json_arg *items = jsv_get(sc, "items");
+    const char *item_schema = items && !items->is_string ? items->value : NULL;
+    const char *p = *pp + 1;
+    if (!jsv_ws(&p)) return JSV_INVALID;
+    while (*p != ']') {
+        jsv_status st = jsv_value(c, item_schema, &p, depth + 1);
+        if (st != JSV_COMPLETE) return st;
+        if (!jsv_ws(&p)) return JSV_INVALID;
+        if (!*p) return JSV_PARTIAL;
+        if (*p == ']') break;
+        if (*p++ != ',') return JSV_INVALID;
+        /* A comma promises another item: step past it so "]" is refused. */
+        if (!jsv_ws(&p)) return JSV_INVALID;
+        if (*p == ']') return JSV_INVALID;
+    }
+    *pp = p + 1;
+    return JSV_COMPLETE;
+}
+
+static jsv_status jsv_object(jsv_ctx *c, const json_args *sc, const char **pp, int depth) {
+    json_args props = {0};
+    const json_arg *a = jsv_get(sc, "properties");
+    if (a && !a->is_string) json_args_parse(a->value, &props);
+    a = jsv_get(sc, "additionalProperties");
+    const bool open = a ? strcmp(a->value, "false") != 0 : props.len == 0;
+    const char *extra_schema = a && a->value[0] == '{' ? a->value : NULL;
+
+    /* keys[i] is property i as it must be spelled; props.v[i].used marks it
+     * written.  A required name that is not a listed property is ignored. */
+    char **keys = xmalloc((size_t)(props.len + 1) * sizeof(keys[0]));
+    bool *required = xmalloc((size_t)props.len + 1);
+    memset(required, 0, (size_t)props.len + 1);
+    for (int i = 0; i < props.len; i++) {
+        buf b = {0};
+        json_escape(&b, props.v[i].key);
+        keys[i] = buf_take(&b);
+    }
+    a = jsv_get(sc, "required");
+    if (a && a->value[0] == '[') {
+        const char *q = a->value + 1;
+        for (json_ws(&q); *q == '"'; json_ws(&q)) {
+            char *name = NULL;
+            if (!json_string(&q, &name)) break;
+            for (int i = 0; i < props.len; i++) {
+                if (!strcmp(props.v[i].key, name)) required[i] = true;
+            }
+            free(name);
+            json_ws(&q);
+            if (*q == ',') q++;
+        }
+    }
+
+    jsv_status st = JSV_INVALID;
+    char **unused = xmalloc((size_t)(props.len + 1) * sizeof(unused[0]));
+    const char *p = *pp + 1;
+    if (!jsv_ws(&p)) goto done;
+    while (*p != '}') {
+        if (!*p) { st = JSV_PARTIAL; goto done; }
+        if (*p != '"') goto done;
+        const char *key = p;
+        int n_unused = 0;
+        for (int i = 0; i < props.len; i++) {
+            if (!props.v[i].used) unused[n_unused++] = keys[i];
+        }
+        jsv_status kst = open ? jsv_string(&p) : jsv_one_of(c, &p, unused, n_unused);
+        if (kst != JSV_COMPLETE) { st = kst; goto done; }
+        const char *value_schema = extra_schema;
+        for (int i = 0; i < props.len; i++) {
+            if (props.v[i].used || strlen(keys[i]) != (size_t)(p - key) ||
+                memcmp(keys[i], key, (size_t)(p - key))) continue;
+            props.v[i].used = true;
+            value_schema = props.v[i].is_string ? NULL : props.v[i].value;
+            n_unused--;
+            break;
+        }
+        if (!jsv_ws(&p)) goto done;
+        if (!*p) { st = JSV_PARTIAL; goto done; }
+        if (*p++ != ':') goto done;
+        jsv_status vst = jsv_value(c, value_schema, &p, depth + 1);
+        if (vst != JSV_COMPLETE) { st = vst; goto done; }
+        if (!jsv_ws(&p)) goto done;
+        if (!*p) { st = JSV_PARTIAL; goto done; }
+        if (*p == '}') break;
+        if (*p++ != ',') goto done;
+        /* A comma promises another key: refuse it when none is left, and
+         * step past it so "}" is refused. */
+        if (!open && n_unused == 0) goto done;
+        if (!jsv_ws(&p)) goto done;
+        if (*p == '}') goto done;
+    }
+    st = JSV_COMPLETE;
+    for (int i = 0; i < props.len; i++) {
+        if (required[i] && !props.v[i].used) st = JSV_INVALID;
+    }
+    *pp = p + 1;
+done:
+    for (int i = 0; i < props.len; i++) free(keys[i]);
+    free(keys);
+    free(required);
+    free(unused);
+    json_args_free(&props);
+    return st;
+}
+
+static jsv_status jsv_value(jsv_ctx *c, const char *schema, const char **pp, int depth) {
+    if (depth > JSV_MAX_DEPTH || !jsv_ws(pp)) return JSV_INVALID;
+    if (!**pp) return JSV_PARTIAL;
+    json_args sc = {0};
+    if (schema) json_args_parse(schema, &sc); /* true, {} or absent: any value */
+    jsv_status st = JSV_INVALID;
+    const json_arg *a;
+    const json_arg *all = jsv_get(&sc, "allOf");
+    char *only = NULL;
+    if (all && all->value[0] == '[') {
+        /* pydantic wraps a $ref as allOf: [{$ref}].  More branches than one
+         * are not intersected; the node is then checked without them. */
+        const char *q = all->value + 1;
+        if (json_raw_value(&q, &only)) {
+            json_ws(&q);
+            if (*q != ']') {
+                free(only);
+                only = NULL;
+            }
+        }
+    }
+    if (only) {
+        st = jsv_value(c, only, pp, depth + 1);
+    } else if ((a = jsv_get(&sc, "$ref")) && a->is_string) {
+        char *target = jsv_resolve_ref(c->root, a->value);
+        st = jsv_value(c, target, pp, depth + 1);
+        free(target);
+    } else if (((a = jsv_get(&sc, "anyOf")) || (a = jsv_get(&sc, "oneOf"))) &&
+               a->value[0] == '[') {
+        /* A JSON value ends at the same byte whatever schema reads it, so the
+         * first branch that completes decides; otherwise the text may still
+         * grow into any branch that is not ruled out. */
+        const char *q = a->value + 1;
+        for (json_ws(&q); *q && *q != ']' && st != JSV_COMPLETE; json_ws(&q)) {
+            char *branch = NULL;
+            if (!json_raw_value(&q, &branch)) break;
+            const char *p = *pp;
+            const jsv_status bst = jsv_value(c, branch, &p, depth + 1);
+            free(branch);
+            if (bst == JSV_COMPLETE) *pp = p;
+            if (bst != JSV_INVALID) st = bst;
+            json_ws(&q);
+            if (*q == ',') q++;
+        }
+    } else if (((a = jsv_get(&sc, "enum")) && a->value[0] == '[') ||
+               (a = jsv_get(&sc, "const"))) {
+        char **lit = NULL;
+        int n;
+        if (!strcmp(a->key, "enum")) {
+            n = jsv_enum_literals(a->value, &lit);
+        } else {
+            lit = xmalloc(sizeof(lit[0]));
+            lit[0] = jsv_literal(a);
+            n = 1;
+        }
+        st = jsv_one_of(c, pp, lit, n);
+        for (int i = 0; i < n; i++) free(lit[i]);
+        free(lit);
+    } else {
+        const int kinds = sc.len ? schema_json_kinds(schema) : JSON_KIND_ANY;
+        char *bools[] = {"true", "false"};
+        char *null[] = {"null"};
+        const char *p = *pp;
+        if (*p == '{') {
+            if (kinds & JSON_KIND_OBJECT) st = jsv_object(c, &sc, pp, depth);
+        } else if (*p == '[') {
+            if (kinds & JSON_KIND_ARRAY) st = jsv_array(c, &sc, pp, depth);
+        } else if (*p == '"') {
+            if (kinds & JSON_KIND_STRING) st = jsv_string(pp);
+        } else if (*p == 't' || *p == 'f') {
+            if (kinds & JSON_KIND_BOOL) st = jsv_one_of(c, pp, bools, 2);
+        } else if (*p == 'n') {
+            if (kinds & JSON_KIND_NULL) st = jsv_one_of(c, pp, null, 1);
+        } else if ((*p == '-' || isdigit((unsigned char)*p)) &&
+                   (kinds & (JSON_KIND_NUMBER | JSON_KIND_INTEGER))) {
+            bool integer = false;
+            const int scan = json_number_scan(&p, &integer);
+            if (scan && (integer || (kinds & JSON_KIND_NUMBER))) {
+                st = scan == 2 ? JSV_COMPLETE : JSV_PARTIAL;
+                if (scan == 2) {
+                    if (!*p) c->open_number = true;
+                    *pp = p;
+                }
+            }
+        }
+    }
+    free(only);
+    json_args_free(&sc);
+    return st;
+}
+
+/* JSV_COMPLETE when `text` is JSON the schema accepts, JSV_PARTIAL when more
+ * text can make it so, JSV_INVALID when nothing can.  *open_number is set when
+ * a complete text ends in a number, which further digits would still extend. */
+static jsv_status json_schema_check(const char *schema, const char *text, bool *open_number) {
+    jsv_ctx c = {.root = schema};
+    const char *p = text;
+    jsv_status st = jsv_value(&c, schema, &p, 0);
+    if (st == JSV_COMPLETE && (!jsv_ws(&p) || *p)) st = JSV_INVALID;
+    if (open_number) *open_number = c.open_number;
+    return st;
+}
+
+/* OpenAI response_format.  "text" leaves the reply free, "json_object" asks
+ * for any JSON object and "json_schema" for JSON matching json_schema.schema.
+ * *schema_out becomes the schema the reply must satisfy, or NULL for none. */
+static bool parse_response_format(const char **p, char **schema_out,
+                                  char *err, size_t errlen) {
+    char *raw = NULL;
+    if (!json_raw_value(p, &raw)) {
+        snprintf(err, errlen, "invalid JSON request");
+        return false;
+    }
+    free(*schema_out);
+    *schema_out = NULL;
+    bool ok = !strcmp(raw, "null");
+    json_args f = {0};
+    if (json_args_parse(raw, &f)) {
+        const json_arg *type = jsv_get(&f, "type");
+        const json_arg *js = jsv_get(&f, "json_schema");
+        const char *name = type && type->is_string ? type->value : "";
+        if (!strcmp(name, "text")) {
+            ok = true;
+        } else if (!strcmp(name, "json_object")) {
+            *schema_out = xstrdup("{\"type\":\"object\"}");
+            ok = true;
+        } else if (!strcmp(name, "json_schema") && js && !js->is_string) {
+            json_args j = {0};
+            if (json_args_parse(js->value, &j)) {
+                const json_arg *schema = jsv_get(&j, "schema");
+                if (schema && schema->value[0] == '{') {
+                    *schema_out = xstrdup(schema->value);
+                    ok = true;
+                }
+                json_args_free(&j);
+            }
+        }
+        json_args_free(&f);
+    }
+    free(raw);
+    if (!ok) {
+        snprintf(err, errlen, "unsupported response_format: use type text, "
+                 "json_object, or json_schema with json_schema.schema");
+    }
+    return ok;
 }
 
 static bool parse_glm_generated_message_ex(const char *text,
@@ -12825,6 +13250,106 @@ static void *decode_worker_main(void *arg) {
  * shorter than the full prompt, we prefill to that boundary, store it, and
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
+/* Whether `piece` may follow `content` in a reply held to r->response_schema.
+ * With tools on offer the reply may be a tool call instead, which the tool
+ * parser owns from its opening marker on. */
+static bool response_piece_fits(const request *r, const char *content,
+                                const char *piece, size_t piece_len,
+                                jsv_status *status, bool *open_number) {
+    buf next = {0};
+    buf_puts(&next, content);
+    buf_append(&next, piece, piece_len);
+    *status = json_schema_check(r->response_schema, next.ptr ? next.ptr : "", open_number);
+    bool fits = *status != JSV_INVALID;
+    if (!fits && r->has_tools) {
+        const char *marker = r->model_syntax == SERVER_MODEL_SYNTAX_GLM ?
+            "<tool_call>" : DS4_TOOL_CALLS_START;
+        const char *t = skip_ascii_ws(next.ptr ? next.ptr : "");
+        const size_t n = strlen(t), m = strlen(marker);
+        fits = n > 0 && !strncmp(t, marker, n < m ? n : m);
+    }
+    buf_free(&next);
+    return fits;
+}
+
+typedef struct {
+    float logit;
+    int id;
+} token_logit;
+
+/* The engine's own value for a logit that must not be picked (DS4_NEG_INF in
+ * ds4.c): the build uses -ffast-math, so real infinities are off the table. */
+#define RESPONSE_LOGIT_REFUSED (-1.0e30f)
+
+static int token_logit_desc(const void *a, const void *b) {
+    const float x = ((const token_logit *)a)->logit, y = ((const token_logit *)b)->logit;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Pick the next token of a reply held to r->response_schema.  The request's
+ * own sampler proposes; a token that would break the schema has its logit
+ * removed and the sampler draws again.  When it keeps proposing text the
+ * schema forbids, the likeliest token that fits is taken instead.  A stop
+ * token fits once the reply is complete.  *closes is set when the chosen
+ * token completes the reply, so the caller can end the turn without waiting
+ * for the model to stop.  Returns -1 when no token fits. */
+static int response_format_sample(server *s, server_slot *slot, const request *r,
+                                  const char *content, float temperature,
+                                  int top_k, float top_p, float min_p,
+                                  uint64_t *rng, bool *closes) {
+    const int n_vocab = ds4_engine_vocab_size(s->engine);
+    float *logits = xmalloc((size_t)n_vocab * sizeof(logits[0]));
+    token_logit *order = NULL;
+    int token = -1;
+    *closes = false;
+    if (ds4_session_copy_logits(slot->session, logits, n_vocab) != n_vocab) goto done;
+    const bool complete =
+        json_schema_check(r->response_schema, content, NULL) == JSV_COMPLETE;
+    for (int tries = 0;; tries++) {
+        int cand;
+        if (tries < 16) {
+            cand = ds4_sample_logits(logits, n_vocab, temperature, top_k,
+                                     top_p, min_p, rng);
+        } else {
+            if (!order) {
+                order = xmalloc((size_t)n_vocab * sizeof(order[0]));
+                for (int i = 0; i < n_vocab; i++) {
+                    order[i].logit = logits[i];
+                    order[i].id = i;
+                }
+                qsort(order, (size_t)n_vocab, sizeof(order[0]), token_logit_desc);
+            }
+            if (tries - 16 >= n_vocab) break;
+            cand = order[tries - 16].id;
+            if (logits[cand] <= RESPONSE_LOGIT_REFUSED) continue;
+        }
+        if (cand < 0) break;
+        bool fits = false;
+        if (ds4_token_is_stop_for_think_mode(s->engine, cand, r->think_mode)) {
+            fits = complete;
+        } else {
+            size_t piece_len = 0;
+            char *piece = ds4_token_text(s->engine, cand, &piece_len);
+            jsv_status status = JSV_INVALID;
+            bool open_number = false;
+            fits = piece_len > 0 &&
+                   response_piece_fits(r, content, piece, piece_len,
+                                       &status, &open_number);
+            free(piece);
+            if (fits) *closes = status == JSV_COMPLETE && !open_number;
+        }
+        if (fits) {
+            token = cand;
+            break;
+        }
+        logits[cand] = RESPONSE_LOGIT_REFUSED;
+    }
+done:
+    free(order);
+    free(logits);
+    return token;
+}
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -13333,7 +13858,10 @@ decode_again:
         ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
         getenv("DS4_MTP_SPEC_DISABLE") == NULL;
     bool chain_allowed = !s->batched_mode && !chain_speculative &&
-                         !j->req.ignore_eos && !j->req.has_tools;
+                         !j->req.ignore_eos && !j->req.has_tools &&
+                         !j->req.response_schema;
+    /* response_format: set when the token just sampled completes the reply. */
+    bool response_closes = false;
     if (chain_allowed) {
         int lever_chain = 0;
         glm_levers_get("chain_decode", &lever_chain);
@@ -13404,6 +13932,14 @@ decode_again:
                 break;
             }
             chain_pending = true;
+        } else if (j->req.response_schema && !thinking.inside) {
+            /* The reply is what follows the reasoning. */
+            const char *content = text.ptr ? text.ptr : "";
+            const char *think_end = find_last_substr(content, "</think>");
+            if (think_end) content = think_end + 8;
+            token = response_format_sample(s, slot, &j->req, content,
+                                           temperature, top_k, top_p, min_p,
+                                           &rng, &response_closes);
         } else {
             token = j->req.ignore_eos ?
                 ds4_session_argmax_ignoring_eos(slot->session,
@@ -13413,7 +13949,9 @@ decode_again:
         }
         if (token < 0) {
             finish = "error";
-            snprintf(err, sizeof(err), "failed to select a non-EOS token");
+            snprintf(err, sizeof(err), j->req.response_schema ?
+                     "no token fits the response_format schema" :
+                     "failed to select a non-EOS token");
             break;
         }
         if (ds4_token_is_stop_for_think_mode(s->engine,
@@ -13492,7 +14030,8 @@ decode_again:
                     err, sizeof(err));
             } else {
                 ntok = ds4_session_eval_speculative(
-                    slot->session, token, max_tokens - completion,
+                    slot->session, token,
+                    j->req.response_schema ? 1 : max_tokens - completion,
                     eos_token, temperature, top_k, top_p, min_p, &rng,
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
@@ -13695,6 +14234,11 @@ decode_again:
 
             if (j->req.kind == REQ_CHAT && j->req.has_tools && saw_tool_end) {
                 finish = "tool_calls";
+                stop_decode = true;
+                break;
+            }
+            if (response_closes) {
+                finish = "stop";
                 stop_decode = true;
                 break;
             }
@@ -18779,6 +19323,154 @@ static void test_parse_glm_tool_call_types_arguments_by_schema(void) {
     tool_schema_orders_free(&orders);
 }
 
+/* response_format: the schema is what pydantic emits for
+ *   class Details: label: str
+ *   class Report: tags: list[str]; details: Details */
+#define TEST_REPORT_SCHEMA \
+    "{\"$defs\":{\"Details\":{\"properties\":{\"label\":{\"title\":\"Label\"," \
+    "\"type\":\"string\"}},\"required\":[\"label\"],\"title\":\"Details\"," \
+    "\"type\":\"object\"}},\"properties\":{\"tags\":{\"items\":{\"type\":" \
+    "\"string\"},\"title\":\"Tags\",\"type\":\"array\"},\"details\":{\"$ref\":" \
+    "\"#/$defs/Details\"}},\"required\":[\"tags\",\"details\"],\"title\":" \
+    "\"Report\",\"type\":\"object\"}"
+
+static void test_json_schema_check(void) {
+    const char *report = TEST_REPORT_SCHEMA;
+    bool open = false;
+#define CHECK(schema, text, want) \
+    TEST_ASSERT(json_schema_check((schema), (text), &open) == (want))
+
+    CHECK(report, "", JSV_PARTIAL);
+    CHECK(report, "{", JSV_PARTIAL);
+    CHECK(report, "B", JSV_INVALID);
+    CHECK(report, "\"BANANA\"", JSV_INVALID);
+    CHECK(report, "{\"tags\":[\"a\",\"b\"],\"details\":{\"label\":\"sample\"}}", JSV_COMPLETE);
+    TEST_ASSERT(!open);
+    CHECK(report, "{\n  \"tags\": [\"a\", \"b\"],\n  \"details\": {\"label\": \"sample\"}\n}\n", JSV_COMPLETE);
+    /* Any key order; every required key before the object closes. */
+    CHECK(report, "{\"details\":{\"label\":\"s\"},\"tags\":[]}", JSV_COMPLETE);
+    CHECK(report, "{\"tags\":[\"a\",\"b\"]}", JSV_INVALID);
+    CHECK(report, "{\"tags\":[],\"details\":{}}", JSV_INVALID);
+    CHECK(report, "{\"tags\":[\"a\",\"b\"],", JSV_PARTIAL);
+    CHECK(report, "{\"tags\":[\"a\",\"b\"],\"det", JSV_PARTIAL);
+    /* Only listed keys, each once, and no comma once none is left. */
+    CHECK(report, "{\"tags\":[\"a\",\"b\"],\"x", JSV_INVALID);
+    CHECK(report, "{\"tags\":[],\"tags\"", JSV_INVALID);
+    CHECK(report, "{\"details\":{\"label\":\"s\"},\"tags\":[],", JSV_INVALID);
+    CHECK(report, "{\"tags\":[1", JSV_INVALID);
+    CHECK(report, "{\"tags\":[\"a\",]", JSV_INVALID);
+    CHECK(report, "{\"tags\":\"a\"", JSV_INVALID);
+    CHECK(report, "{\"tags\":[],\"details\":{\"label\":\"s\"}} and more", JSV_INVALID);
+    /* Strings: a raw newline and an unknown escape are not JSON. */
+    CHECK(report, "{\"tags\":[\"a\\n\\u00e9\\\"\"", JSV_PARTIAL);
+    CHECK(report, "{\"tags\":[\"a\nb", JSV_INVALID);
+    CHECK(report, "{\"tags\":[\"a\\q", JSV_INVALID);
+    CHECK(report, "{\"tags\":[\"a\\u00g", JSV_INVALID);
+
+    const char *any_object = "{\"type\":\"object\"}"; /* json_object */
+    CHECK(any_object, "{\"a\":[1,{\"b\":null}],\"c\":-1.5e3}", JSV_COMPLETE);
+    CHECK(any_object, "[1]", JSV_INVALID);
+    CHECK(any_object, "{\"a\":01", JSV_INVALID);
+
+    const char *choice = "{\"enum\":[\"red\",\"green\",1,12]}";
+    CHECK(choice, "\"re", JSV_PARTIAL);
+    CHECK(choice, "\"red\"", JSV_COMPLETE);
+    CHECK(choice, "\"blue\"", JSV_INVALID);
+    CHECK(choice, "1", JSV_COMPLETE);
+    TEST_ASSERT(open); /* 12 is still reachable */
+    CHECK("{\"const\":\"x\"}", "\"x\"", JSV_COMPLETE);
+    CHECK("{\"const\":\"x\"}", "\"y", JSV_INVALID);
+
+    const char *optional = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}";
+    CHECK(optional, "nul", JSV_PARTIAL);
+    CHECK(optional, "null", JSV_COMPLETE);
+    CHECK(optional, "\"x\"", JSV_COMPLETE);
+    CHECK(optional, "1", JSV_INVALID);
+
+    CHECK("{\"type\":\"integer\"}", "12", JSV_COMPLETE);
+    TEST_ASSERT(open);
+    CHECK("{\"type\":\"integer\"}", "1.", JSV_INVALID);
+    CHECK("{\"type\":\"number\"}", "1.", JSV_PARTIAL);
+    CHECK("{\"type\":\"number\"}", "-", JSV_PARTIAL);
+    CHECK("{\"type\":\"number\"}", "1.5e3", JSV_COMPLETE);
+    CHECK("{\"type\":\"number\"}", "01", JSV_INVALID);
+    CHECK("{\"type\":[\"boolean\",\"null\"]}", "fals", JSV_PARTIAL);
+    CHECK("{\"type\":[\"boolean\",\"null\"]}", "\"x\"", JSV_INVALID);
+
+    /* allOf with one branch, additionalProperties, a recursive $ref. */
+    CHECK("{\"$defs\":{\"D\":{\"type\":\"integer\"}},\"allOf\":[{\"$ref\":\"#/$defs/D\"}]}",
+          "\"x\"", JSV_INVALID);
+    const char *open_object =
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},"
+        "\"additionalProperties\":{\"type\":\"string\"}}";
+    CHECK(open_object, "{\"a\":1,\"b\":\"x\"}", JSV_COMPLETE);
+    CHECK(open_object, "{\"a\":1,\"b\":2", JSV_INVALID);
+    const char *list =
+        "{\"$defs\":{\"N\":{\"type\":\"object\",\"properties\":{\"next\":{\"anyOf\":"
+        "[{\"$ref\":\"#/$defs/N\"},{\"type\":\"null\"}]}},\"required\":[\"next\"]}},"
+        "\"$ref\":\"#/$defs/N\"}";
+    CHECK(list, "{\"next\":{\"next\":null}}", JSV_COMPLETE);
+    CHECK(list, "{\"next\":{}}", JSV_INVALID);
+
+    /* Whitespace between tokens is bounded. */
+    buf ws = {0};
+    buf_putc(&ws, '{');
+    for (int i = 0; i < JSV_MAX_WS; i++) buf_putc(&ws, '\n');
+    CHECK(any_object, ws.ptr, JSV_PARTIAL);
+    buf_putc(&ws, '\n');
+    CHECK(any_object, ws.ptr, JSV_INVALID);
+    buf_free(&ws);
+#undef CHECK
+}
+
+static void test_parse_response_format(void) {
+    char err[160] = {0};
+    char *schema = NULL;
+    const char *p = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"Report\","
+                    "\"strict\":true,\"schema\":" TEST_REPORT_SCHEMA "}}";
+    TEST_ASSERT(parse_response_format(&p, &schema, err, sizeof(err)));
+    TEST_ASSERT(schema && !strcmp(schema, TEST_REPORT_SCHEMA));
+    p = "{\"type\":\"json_object\"}";
+    TEST_ASSERT(parse_response_format(&p, &schema, err, sizeof(err)));
+    TEST_ASSERT(schema && !strcmp(schema, "{\"type\":\"object\"}"));
+    p = "{\"type\":\"text\"}";
+    TEST_ASSERT(parse_response_format(&p, &schema, err, sizeof(err)));
+    TEST_ASSERT(schema == NULL);
+    p = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"Report\"}}";
+    TEST_ASSERT(!parse_response_format(&p, &schema, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "unsupported response_format") != NULL);
+    free(schema);
+
+    /* An unknown type is refused, not ignored. */
+    request r;
+    bool ok = parse_chat_request(NULL, NULL,
+        "{\"model\":\"glm-5.3-flash\",\"response_format\":{\"type\":\"grammar\"},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+        1, 100, &r, err, sizeof(err));
+    TEST_ASSERT(!ok);
+    TEST_ASSERT(strstr(err, "unsupported response_format") != NULL);
+    if (ok) request_free(&r);
+}
+
+/* With tools on offer a held reply may still be a tool call. */
+static void test_response_piece_fits_tool_call(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 16);
+    r.model_syntax = SERVER_MODEL_SYNTAX_GLM;
+    r.response_schema = xstrdup("{\"type\":\"object\"}");
+    jsv_status st;
+    bool open;
+    TEST_ASSERT(response_piece_fits(&r, "", "{\"a\"", 4, &st, &open));
+    TEST_ASSERT(!response_piece_fits(&r, "", "Sure", 4, &st, &open));
+    TEST_ASSERT(!response_piece_fits(&r, "", "<tool_call>", 11, &st, &open));
+    r.has_tools = true;
+    TEST_ASSERT(response_piece_fits(&r, "\n", "<tool_call>", 11, &st, &open));
+    TEST_ASSERT(response_piece_fits(&r, "<tool_call>bash", "<arg_key>", 9, &st, &open));
+    TEST_ASSERT(!response_piece_fits(&r, "", "<think>", 7, &st, &open));
+    TEST_ASSERT(!response_piece_fits(&r, "{", "<tool_call>", 11, &st, &open));
+    request_free(&r);
+}
+
 static void test_dsml_parser_recovers_loose_nested_parameters(void) {
     const char *generated =
         "review done\n\n"
@@ -22426,6 +23118,9 @@ static void ds4_server_unit_tests_run(void) {
     test_parse_short_dsml_and_canonical_suffix();
     test_parse_glm_tool_call_message();
     test_parse_glm_tool_call_types_arguments_by_schema();
+    test_json_schema_check();
+    test_parse_response_format();
+    test_response_piece_fits_tool_call();
     test_dsml_parser_recovers_loose_nested_parameters();
     test_dsml_repair_produces_parseable_calls();
     test_tool_parse_failure_returns_recoverable_finish();
