@@ -2,6 +2,12 @@ import json, os, sys, glob
 d = sys.argv[1]
 bad = 0; total = 0; notes = {}
 def note(k): notes[k] = notes.get(k, 0) + 1
+def same_arg(a, e):
+    # Traces record every argument as a string; the replay has no tool schemas,
+    # so a value that is JSON comes back typed.
+    if a == e: return True
+    try: return isinstance(e, str) and not isinstance(a, str) and json.loads(e) == a
+    except ValueError: return False
 for raw in sorted(glob.glob(os.path.join(d, 'sample_*.raw'))):
     base = raw[:-4]; total += 1
     expected = json.load(open(base + '.expected.json'))
@@ -40,7 +46,8 @@ for raw in sorted(glob.glob(os.path.join(d, 'sample_*.raw'))):
         if a['name'] != e['name']: problems.append('call %d name %r != expected %r' % (i, a['name'], e['name']))
         try:
             aj = json.loads(a['arguments']); ej = json.loads(e['arguments'])
-            if aj != ej: problems.append('call %d arguments differ from expected' % i)
+            if aj.keys() != ej.keys() or any(not same_arg(aj[k], ej[k]) for k in ej):
+                problems.append('call %d arguments differ from expected' % i)
         except Exception as ex:
             problems.append('call %d arguments not JSON: %s | %s' % (i, ex, a['arguments'][:100]))
         if not a['arguments']: problems.append('call %d EMPTY arguments' % i)

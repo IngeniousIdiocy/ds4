@@ -51,7 +51,7 @@ static int run_sample(const char *dir, const char *name, int maxchunk, int think
     bool ok = parse_generated_message_for_response_for_syntax(
         SERVER_MODEL_SYNTAX_GLM, raw.ptr ? raw.ptr : "", true,
         strstr(raw.ptr ? raw.ptr : "", "<tool_call>") != NULL,
-        think ? true : false, &finish, err, sizeof err, &content, &reasoning, &calls, &recovered);
+        think ? true : false, &finish, err, sizeof err, &content, &reasoning, &calls, &recovered, NULL);
     if (calls.len) { apply_openai_stream_tool_ids(&calls, &st); finish = "tool_calls"; }
     openai_sse_finish_live(sv[0], NULL, &r, id, &st, raw.ptr ? raw.ptr : "", raw.len, &calls, finish, 10, 4);
     shutdown(sv[0], SHUT_WR); close(sv[0]); pthread_join(th, NULL); close(sv[1]);

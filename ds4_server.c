@@ -751,6 +751,7 @@ typedef struct {
      * happens to be named "tool_search". */
     bool responses_tool_search;
     char **prop;
+    char **prop_schema;
     int len;
     int cap;
 } tool_schema_order;
@@ -934,8 +935,12 @@ static void tool_schema_order_free(tool_schema_order *o) {
     free(o->name);
     free(o->wire_name);
     free(o->namespace);
-    for (int i = 0; i < o->len; i++) free(o->prop[i]);
+    for (int i = 0; i < o->len; i++) {
+        free(o->prop[i]);
+        free(o->prop_schema[i]);
+    }
     free(o->prop);
+    free(o->prop_schema);
     memset(o, 0, sizeof(*o));
 }
 
@@ -945,11 +950,13 @@ static void tool_schema_orders_free(tool_schema_orders *orders) {
     memset(orders, 0, sizeof(*orders));
 }
 
-static void tool_schema_order_prop_push(tool_schema_order *o, char *prop) {
+static void tool_schema_order_prop_push(tool_schema_order *o, char *prop, char *schema) {
     if (o->len == o->cap) {
         o->cap = o->cap ? o->cap * 2 : 8;
         o->prop = xrealloc(o->prop, (size_t)o->cap * sizeof(o->prop[0]));
+        o->prop_schema = xrealloc(o->prop_schema, (size_t)o->cap * sizeof(o->prop_schema[0]));
     }
+    o->prop_schema[o->len] = schema;
     o->prop[o->len++] = prop;
 }
 
@@ -1662,8 +1669,12 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
                     return false;
                 }
                 p++;
-                tool_schema_order_prop_push(order, prop);
-                if (!json_skip_value(&p)) return false;
+                char *schema = NULL;
+                if (!json_raw_value(&p, &schema)) {
+                    free(prop);
+                    return false;
+                }
+                tool_schema_order_prop_push(order, prop, schema);
                 json_ws(&p);
                 if (*p == ',') p++;
                 json_ws(&p);
@@ -6028,11 +6039,121 @@ static void trim_const_span(const char **start, const char **end) {
     while (*end > *start && isspace((unsigned char)(*end)[-1])) (*end)--;
 }
 
+/* GLM writes every argument as bare text between <arg_value> tags: a string
+ * is its raw characters and anything else is JSON.  The tags do not say which,
+ * so the tool's schema decides.  A value is returned as JSON when it parses as
+ * one complete non-string JSON value of a kind the property admits, and as a
+ * string otherwise.  With no schema for the property every kind is admitted. */
+enum {
+    JSON_KIND_STRING = 1, JSON_KIND_NUMBER = 2, JSON_KIND_BOOL = 4,
+    JSON_KIND_NULL = 8, JSON_KIND_ARRAY = 16, JSON_KIND_OBJECT = 32,
+    JSON_KIND_ANY = 63,
+};
+
+static int json_kind_from_type_name(const char *name) {
+    if (!strcmp(name, "string")) return JSON_KIND_STRING;
+    if (!strcmp(name, "number") || !strcmp(name, "integer")) return JSON_KIND_NUMBER;
+    if (!strcmp(name, "boolean")) return JSON_KIND_BOOL;
+    if (!strcmp(name, "null")) return JSON_KIND_NULL;
+    if (!strcmp(name, "array")) return JSON_KIND_ARRAY;
+    if (!strcmp(name, "object")) return JSON_KIND_OBJECT;
+    return 0;
+}
+
+/* Kinds a property schema admits: its "type" (a name or a list of names) or
+ * the union of its anyOf/oneOf branches.  A schema that says neither (a $ref,
+ * an enum, an empty schema) admits every kind. */
+static int schema_json_kinds(const char *schema) {
+    json_args keys = {0};
+    if (!json_args_parse(schema, &keys)) return JSON_KIND_ANY;
+    int kinds = 0;
+    bool constrained = false;
+    for (int i = 0; i < keys.len; i++) {
+        const json_arg *k = &keys.v[i];
+        const bool is_type = !strcmp(k->key, "type");
+        if (is_type && k->is_string) {
+            kinds |= json_kind_from_type_name(k->value);
+            constrained = true;
+        } else if ((is_type || !strcmp(k->key, "anyOf") || !strcmp(k->key, "oneOf")) &&
+                   k->value[0] == '[') {
+            const char *p = k->value + 1;
+            for (json_ws(&p); *p && *p != ']'; json_ws(&p)) {
+                char *item = NULL;
+                if (*p == '"') {
+                    if (!json_string(&p, &item)) break;
+                    kinds |= json_kind_from_type_name(item);
+                } else {
+                    if (!json_raw_value(&p, &item)) break;
+                    kinds |= schema_json_kinds(item);
+                }
+                free(item);
+                json_ws(&p);
+                if (*p == ',') p++;
+            }
+            constrained = true;
+        }
+    }
+    json_args_free(&keys);
+    return constrained ? kinds : JSON_KIND_ANY;
+}
+
+static int tool_param_json_kinds(const tool_schema_orders *orders,
+                                 const char *tool, const char *key) {
+    const tool_schema_order *order = tool_schema_orders_find(orders, tool);
+    if (!order) return JSON_KIND_ANY;
+    for (int i = 0; i < order->len; i++) {
+        if (!strcmp(order->prop[i], key)) return schema_json_kinds(order->prop_schema[i]);
+    }
+    return JSON_KIND_ANY;
+}
+
+/* JSON's number grammar.  json_number() is strtod(), which also takes hex,
+ * "inf" and leading zeros; a bare argument such as 007 must stay a string. */
+static bool json_strict_number(const char **p) {
+    const char *q = *p;
+    if (*q == '-') q++;
+    if (*q == '0') q++;
+    else if (isdigit((unsigned char)*q)) while (isdigit((unsigned char)*q)) q++;
+    else return false;
+    if (*q == '.') {
+        if (!isdigit((unsigned char)*++q)) return false;
+        while (isdigit((unsigned char)*q)) q++;
+    }
+    if (*q == 'e' || *q == 'E') {
+        q++;
+        if (*q == '+' || *q == '-') q++;
+        if (!isdigit((unsigned char)*q)) return false;
+        while (isdigit((unsigned char)*q)) q++;
+    }
+    *p = q;
+    return true;
+}
+
+/* The kind of `s` when it is one complete non-string JSON value, else 0. */
+static int json_value_kind(const char *s) {
+    const char *p = s ? s : "";
+    json_ws(&p);
+    int kind;
+    if (*p == '-' || isdigit((unsigned char)*p)) {
+        kind = JSON_KIND_NUMBER;
+        if (!json_strict_number(&p)) return 0;
+    } else {
+        kind = *p == '{' ? JSON_KIND_OBJECT :
+               *p == '[' ? JSON_KIND_ARRAY :
+               *p == 't' || *p == 'f' ? JSON_KIND_BOOL :
+               *p == 'n' ? JSON_KIND_NULL : 0;
+        if (!kind || !json_skip_value(&p)) return 0;
+    }
+    json_ws(&p);
+    return *p == '\0' ? kind : 0;
+}
+
 static bool parse_glm_generated_message_ex(const char *text,
                                            bool require_thinking_closed,
                                            char **content_out,
                                            char **reasoning_out,
-                                           tool_calls *calls) {
+                                           tool_calls *calls,
+                                           const tool_schema_orders *orders) {
     static const char tool_start[] = "<tool_call>";
     static const char tool_end[] = "</tool_call>";
     static const char arg_key_start[] = "<arg_key>";
@@ -6141,7 +6262,9 @@ static bool parse_glm_generated_message_ex(const char *text,
             }
             char *raw_value = xstrndup(p, (size_t)(value_end - p));
             char *value = dsml_unescape_text(raw_value);
-            tool_call_json_args_add(&args, key, value, "true");
+            const bool is_json =
+                (tool_param_json_kinds(orders, name, key) & json_value_kind(value)) != 0;
+            tool_call_json_args_add(&args, key, value, is_json ? "false" : "true");
             free(key);
             free(raw_value);
             free(value);
@@ -6183,11 +6306,12 @@ static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                                   bool require_thinking_closed,
                                                   char **content_out,
                                                   char **reasoning_out,
-                                                  tool_calls *calls) {
+                                                  tool_calls *calls,
+                                                  const tool_schema_orders *orders) {
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return parse_glm_generated_message_ex(text, require_thinking_closed,
                                               content_out, reasoning_out,
-                                              calls);
+                                              calls, orders);
     }
     return parse_deepseek_generated_message_ex(text, require_thinking_closed,
                                                content_out, reasoning_out,
@@ -6205,7 +6329,7 @@ static DS4_SERVER_MAYBE_UNUSED bool parse_generated_message_ex(
                                                  require_thinking_closed,
                                                  content_out,
                                                  reasoning_out,
-                                                 calls);
+                                                 calls, NULL);
 }
 
 /* Try to repair a truncated DSML block.
@@ -6292,7 +6416,8 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             char **content_out,
                                                             char **reasoning_out,
                                                             tool_calls *calls,
-                                                            bool *recovered_out) {
+                                                            bool *recovered_out,
+                                                            const tool_schema_orders *orders) {
     if (recovered_out) *recovered_out = false;
 
     bool parsed_ok = parse_generated_message_ex_for_syntax(syntax,
@@ -6300,7 +6425,8 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                            require_thinking_closed,
                                                            content_out,
                                                            reasoning_out,
-                                                           calls);
+                                                           calls,
+                                                           orders);
     if (parsed_ok) return true;
 
     free(*content_out);
@@ -6338,7 +6464,7 @@ static DS4_SERVER_MAYBE_UNUSED bool parse_generated_message_for_response(
     return parse_generated_message_for_response_for_syntax(
         SERVER_MODEL_SYNTAX_DEEPSEEK, text, has_tools, saw_tool_start,
         require_thinking_closed, finish_io, err, errlen, content_out,
-        reasoning_out, calls, recovered_out);
+        reasoning_out, calls, recovered_out, NULL);
 }
 
 static void append_json_object_string(buf *b, const char *json) {
@@ -13618,7 +13744,7 @@ decode_again:
             char *test_reasoning = NULL;
             bool repair_ok = parse_generated_message_ex_for_syntax(
                 j->req.model_syntax, repaired.ptr, false,
-                &test_content, &test_reasoning, &test_calls);
+                &test_content, &test_reasoning, &test_calls, &j->req.tool_orders);
             free(test_content);
             free(test_reasoning);
             if (repair_ok && test_calls.len > 0) {
@@ -13729,7 +13855,7 @@ decode_again:
             &parsed_content,
             &parsed_reasoning,
             &parsed_calls,
-            &recovered_tool_parse_failure);
+            &recovered_tool_parse_failure, &j->req.tool_orders);
         if (!parsed_ok && recovered_tool_parse_failure && j->req.has_tools && saw_tool_start) {
             /* parse_generated_message failed even though DSML was present.
              * Semantic repair is intentionally avoided: if the parser cannot
@@ -17468,7 +17594,7 @@ static void test_openai_glm_tool_stream_suppresses_raw_tool_call(void) {
     tool_calls calls = {0};
     TEST_ASSERT(parse_generated_message_ex_for_syntax(
         SERVER_MODEL_SYNTAX_GLM, raw, false,
-        &parsed_content, &parsed_reasoning, &calls));
+        &parsed_content, &parsed_reasoning, &calls, NULL));
     TEST_ASSERT(calls.len == 1);
     TEST_ASSERT(openai_sse_finish_live(sv[0], NULL, &r, "chatcmpl_glm_tool", &st,
                                        raw, strlen(raw), &calls,
@@ -17530,7 +17656,7 @@ static void test_openai_glm_malformed_tool_call_returns_text_and_stop(void) {
     bool recovered = false;
     TEST_ASSERT(!parse_generated_message_for_response_for_syntax(
         SERVER_MODEL_SYNTAX_GLM, raw, true, true, false, &finish, err, sizeof(err),
-        &content, &reasoning, &calls, &recovered));
+        &content, &reasoning, &calls, &recovered, NULL));
     TEST_ASSERT(calls.len == 0);
     TEST_ASSERT(!strcmp(finish, "stop"));
     /* Even if a caller hands the finisher "tool_calls" with no call, the
@@ -18582,13 +18708,13 @@ static void test_parse_glm_tool_call_message(void) {
 
     TEST_ASSERT(parse_generated_message_ex_for_syntax(
         SERVER_MODEL_SYNTAX_GLM, generated, true,
-        &content, &reasoning, &calls));
+        &content, &reasoning, &calls, NULL));
     TEST_ASSERT(reasoning && !strcmp(reasoning, "need bash"));
     TEST_ASSERT(content && !strcmp(content, "OK"));
     TEST_ASSERT(calls.len == 1);
     TEST_ASSERT(calls.v[0].name && !strcmp(calls.v[0].name, "bash"));
     TEST_ASSERT(strstr(calls.v[0].arguments, "\"command\": \"echo hi\"") != NULL);
-    TEST_ASSERT(strstr(calls.v[0].arguments, "\"timeout\": \"10\"") != NULL);
+    TEST_ASSERT(strstr(calls.v[0].arguments, "\"timeout\": 10") != NULL);
     TEST_ASSERT(calls.raw_tool_text &&
                 !strncmp(calls.raw_tool_text, "\n\n<tool_call>bash",
                          strlen("\n\n<tool_call>bash")));
@@ -18596,6 +18722,61 @@ static void test_parse_glm_tool_call_message(void) {
     free(content);
     free(reasoning);
     tool_calls_free(&calls);
+}
+
+/* The schema is what pydantic emits for
+ *   class Report: tags: list[str]; details: Details; title: str;
+ *                 note: Optional[str]; alias: Optional[str]; count: int */
+static void test_parse_glm_tool_call_types_arguments_by_schema(void) {
+    tool_schema_orders orders = {0};
+    tool_schema_orders_add_json(&orders,
+        "{\"name\":\"Report\",\"parameters\":{\"type\":\"object\","
+        "\"$defs\":{\"Details\":{\"type\":\"object\",\"properties\":"
+        "{\"label\":{\"type\":\"string\"}}}},"
+        "\"properties\":{"
+        "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
+        "\"details\":{\"$ref\":\"#/$defs/Details\"},"
+        "\"title\":{\"type\":\"string\"},"
+        "\"note\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},"
+        "\"alias\":{\"type\":[\"string\",\"null\"]},"
+        "\"count\":{\"type\":\"integer\"},"
+        "\"ratio\":{\"type\":\"number\"}}}}");
+    const char *generated =
+        "<tool_call>Report"
+        "<arg_key>tags</arg_key><arg_value>[\"a\", \"b\"]</arg_value>"
+        "<arg_key>details</arg_key><arg_value>{\"label\": \"sample\"}</arg_value>"
+        "<arg_key>title</arg_key><arg_value>2024</arg_value>"
+        "<arg_key>note</arg_key><arg_value>123</arg_value>"
+        "<arg_key>alias</arg_key><arg_value>null</arg_value>"
+        "<arg_key>count</arg_key><arg_value>7</arg_value>"
+        "<arg_key>ratio</arg_key><arg_value>007</arg_value>"
+        "<arg_key>extra</arg_key><arg_value>[1, 2</arg_value>"
+        "</tool_call>";
+    char *content = NULL;
+    char *reasoning = NULL;
+    tool_calls calls = {0};
+
+    TEST_ASSERT(parse_generated_message_ex_for_syntax(
+        SERVER_MODEL_SYNTAX_GLM, generated, false,
+        &content, &reasoning, &calls, &orders));
+    TEST_ASSERT(calls.len == 1);
+    const char *a = calls.v[0].arguments;
+    TEST_ASSERT(strstr(a, "\"tags\": [\"a\",\"b\"]") != NULL);
+    TEST_ASSERT(strstr(a, "\"details\": {\"label\":\"sample\"}") != NULL);
+    /* A declared string stays a string whatever it looks like. */
+    TEST_ASSERT(strstr(a, "\"title\": \"2024\"") != NULL);
+    /* Optional[str]: a number is not admitted, null is. */
+    TEST_ASSERT(strstr(a, "\"note\": \"123\"") != NULL);
+    TEST_ASSERT(strstr(a, "\"alias\": null") != NULL);
+    TEST_ASSERT(strstr(a, "\"count\": 7") != NULL);
+    /* Not JSON: returned as the text the model wrote. */
+    TEST_ASSERT(strstr(a, "\"ratio\": \"007\"") != NULL);
+    TEST_ASSERT(strstr(a, "\"extra\": \"[1, 2\"") != NULL);
+
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    tool_schema_orders_free(&orders);
 }
 
 static void test_dsml_parser_recovers_loose_nested_parameters(void) {
@@ -19097,7 +19278,7 @@ static void test_glm_tool_checkpoint_suffix_is_canonical(void) {
     tool_calls calls = {0};
     TEST_ASSERT(parse_generated_message_ex_for_syntax(
         SERVER_MODEL_SYNTAX_GLM, generated, false,
-        &content, &reasoning, &calls));
+        &content, &reasoning, &calls, NULL));
     TEST_ASSERT(calls.len == 1);
 
     request r;
@@ -21297,7 +21478,7 @@ static void test_glm_kv_tool_map_roundtrip_exact_blocks(void) {
         char *content = NULL, *reasoning = NULL;
         tool_calls sampled = {0};
         TEST_ASSERT(parse_generated_message_ex_for_syntax(SERVER_MODEL_SYNTAX_GLM,
-                    generated.ptr, true, &content, &reasoning, &sampled));
+                    generated.ptr, true, &content, &reasoning, &sampled, NULL));
         TEST_ASSERT(sampled.len == (multiple ? 2 : 1));
         server src = {0}, dst = {0};
         pthread_mutex_init(&src.tool_mu, NULL);
@@ -22244,6 +22425,7 @@ static void ds4_server_unit_tests_run(void) {
     test_streaming_holds_partial_utf8();
     test_parse_short_dsml_and_canonical_suffix();
     test_parse_glm_tool_call_message();
+    test_parse_glm_tool_call_types_arguments_by_schema();
     test_dsml_parser_recovers_loose_nested_parameters();
     test_dsml_repair_produces_parseable_calls();
     test_tool_parse_failure_returns_recoverable_finish();
