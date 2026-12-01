@@ -149,6 +149,14 @@ the live token prefix, then compatible rendered-text prefixes from disk, and
 prefills the new suffix. With multiple slots, each slot has its own live state;
 disk is the additional persistence layer, not the only way to retain sessions.
 
+On GLM-5.3 the server also keeps, in memory, a snapshot of the model's
+recurrent state at the end of each prompt, so resending the same prompt or
+regenerating the reply reuses the whole prompt, with or without a disk cache.
+The snapshot costs about 146 MiB per session regardless of context length, so
+`--batched-session N` costs N times that. Editing an earlier message is still
+a full prefill unless the disk KV cache holds a checkpoint before the edit.
+Tensor-parallel and pipeline servers do not take the snapshot.
+
 TP cache loading rebuilds the saved token prefix on both ranks. It is not an
 instantaneous restoration of both GPUs. Pipeline loading redistributes the
 saved layer state over its route.

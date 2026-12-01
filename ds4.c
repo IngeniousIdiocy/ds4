@@ -71705,13 +71705,10 @@ static void ds4_session_glm_boundary_capture(ds4_session *s) {
         fprintf(stderr, "ds4: glm prompt snapshot: allocated %.1f MiB\n",
                 (double)bytes / (1024.0 * 1024.0));
     }
-    const double t0 = now_sec();
     if (!glm53_graph_copy_spec_state_to(g, s->glm_boundary_state, true)) return;
     memcpy(s->glm_boundary_logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
     s->glm_boundary_dense_len = s->glm_dense_cache_len;
     s->glm_boundary_pos = s->checkpoint.len;
-    fprintf(stderr, "ds4: glm prompt snapshot saved pos=%d %.2f ms\n",
-            s->glm_boundary_pos, (now_sec() - t0) * 1000.0);
 }
 
 /* Put the live state back to the prompt boundary.  The caller truncates the
@@ -71721,15 +71718,12 @@ static bool ds4_session_glm_boundary_restore(ds4_session *s, int pos) {
         !s->glm_boundary_state || !s->glm_graph.glm53) {
         return false;
     }
-    const double t0 = now_sec();
     if (!glm53_graph_copy_spec_state_to(&s->glm_graph, s->glm_boundary_state, false)) {
         s->glm_boundary_pos = 0;
         return false;
     }
     memcpy(s->logits, s->glm_boundary_logits, (size_t)DS4_N_VOCAB * sizeof(float));
     s->glm_dense_cache_len = s->glm_boundary_dense_len;
-    fprintf(stderr, "ds4: glm prompt snapshot restored pos=%d from %d %.2f ms\n",
-            pos, s->checkpoint.len, (now_sec() - t0) * 1000.0);
     return true;
 }
 
