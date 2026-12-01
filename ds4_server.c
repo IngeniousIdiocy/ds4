@@ -11811,6 +11811,7 @@ typedef struct {
     int prompt_len;
     int common;
     int rewind_to;
+    bool rewind_refused;
     int start;
     int count;
     int live_id[TRACE_CACHE_WINDOW];
@@ -11854,6 +11855,9 @@ static const char *trace_cache_miss_reason(const trace_cache_diag *d) {
     if (!d || !d->valid) return "unknown";
     if (d->old_pos == 0) return "no-live-checkpoint";
     if (d->rewind_to >= 0) return "live-prefix-rewind";
+    /* The prompt is a prefix of the live state, but the backend could not
+     * step its state back to it (GLM-5.3 without a prompt snapshot). */
+    if (d->rewind_refused) return "live-prefix-rewind-refused";
     if (d->common != d->old_pos) return "token-mismatch";
     if (d->prompt_len < d->old_pos) return "incoming-prompt-shorter-than-live-checkpoint";
     return "live-prefix-match";
@@ -11966,11 +11970,15 @@ static void trace_write_cache_diag(
     }
 }
 
-static int live_prefix_rewind_target(bool backend_can_rewind,
+/* Where to rewind a live session whose state extends the incoming prompt:
+ * one token short of the prompt, so the final prompt token is reevaluated for
+ * its logits, unless a prompt snapshot sits at exactly prompt_len and brings
+ * its logits back. */
+static int live_prefix_rewind_target(bool backend_can_rewind, int snapshot_pos,
                                      int old_pos, int prompt_len, int common) {
     if (!backend_can_rewind || prompt_len <= 1 || prompt_len >= old_pos) return -1;
     if (common != prompt_len) return -1;
-    return prompt_len - 1;
+    return snapshot_pos == prompt_len ? prompt_len : prompt_len - 1;
 }
 
 static void trace_time(FILE *fp) {
@@ -13500,6 +13508,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     pthread_mutex_lock(&s->inference_mu);
     const int old_pos = ds4_session_pos(slot->session);
     const int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
+    const int snapshot_pos = ds4_session_prompt_snapshot_pos(slot->session);
     const bool live_vision_match =
         ds4_session_vision_state_matches(slot->session,
                                          j->req.images, j->req.image_count);
@@ -13581,7 +13590,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         return;
     } else if (cached == 0 && live_vision_prefix_match) {
         const int rewind_to = live_prefix_rewind_target(
-            ds4_engine_is_glm_dsa(s->engine), old_pos,
+            ds4_engine_is_glm_dsa(s->engine), snapshot_pos, old_pos,
             j->req.prompt.len, common);
         if (rewind_to >= 0) {
             pthread_mutex_lock(&s->inference_mu);
@@ -13599,9 +13608,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 cache_source = "memory-rewind";
                 cache_diag.rewind_to = rewind_to;
                 server_log(DS4_LOG_KVCACHE,
+                           rewind_to == j->req.prompt.len ?
+                           "ds4-server: rewound GLM live prefix from %d to the prompt snapshot at %d" :
                            "ds4-server: rewound GLM live prefix from %d to %d; final prompt token will be reevaluated",
                            old_pos, rewind_to);
             } else {
+                cache_diag.rewind_refused = true;
                 server_log(DS4_LOG_KVCACHE,
                            "ds4-server: GLM live prefix rewind from %d to %d requires rebuild",
                            old_pos, rewind_to);
@@ -21512,12 +21524,58 @@ static void test_model_metadata_clamps_completion_to_context(void) {
 }
 
 static void test_live_prefix_rewind_target(void) {
-    TEST_ASSERT(live_prefix_rewind_target(true, 17, 8, 8) == 7);
-    TEST_ASSERT(live_prefix_rewind_target(true, 49826, 48379, 48379) == 48378);
-    TEST_ASSERT(live_prefix_rewind_target(false, 17, 8, 8) == -1);
-    TEST_ASSERT(live_prefix_rewind_target(true, 17, 8, 7) == -1);
-    TEST_ASSERT(live_prefix_rewind_target(true, 8, 8, 8) == -1);
-    TEST_ASSERT(live_prefix_rewind_target(true, 17, 1, 1) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, -1, 17, 8, 8) == 7);
+    TEST_ASSERT(live_prefix_rewind_target(true, -1, 49826, 48379, 48379) == 48378);
+    TEST_ASSERT(live_prefix_rewind_target(false, -1, 17, 8, 8) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, -1, 17, 8, 7) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, -1, 8, 8, 8) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, -1, 17, 1, 1) == -1);
+    /* A prompt snapshot at exactly the prompt end: rewind there, nothing to
+     * reevaluate (exact replay after one token, regenerate after many). */
+    TEST_ASSERT(live_prefix_rewind_target(true, 996, 997, 996, 996) == 996);
+    TEST_ASSERT(live_prefix_rewind_target(true, 1004, 1052, 1004, 1004) == 1004);
+    /* A snapshot anywhere else does not change the target. */
+    TEST_ASSERT(live_prefix_rewind_target(true, 990, 997, 996, 996) == 995);
+    TEST_ASSERT(live_prefix_rewind_target(true, 996, 997, 995, 995) == 994);
+    /* Nor does it make an edited or non-rewinding case rewind. */
+    TEST_ASSERT(live_prefix_rewind_target(true, 996, 997, 996, 990) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(false, 996, 997, 996, 996) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, 996, 996, 996, 996) == -1);
+}
+
+static void test_trace_cache_miss_reason_labels(void) {
+    trace_cache_diag d;
+    ds4_tokens live = {0}, prompt = {0};
+    for (int i = 0; i < 10; i++) ds4_tokens_push(&live, i);
+    for (int i = 0; i < 9; i++) ds4_tokens_push(&prompt, i);
+
+    trace_cache_capture(&d, NULL, &prompt, 0, 0);
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "no-live-checkpoint"));
+
+    /* Exact replay: the prompt is a strict prefix of the live tokens. */
+    trace_cache_capture(&d, &live, &prompt, 10, 9);
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "token-mismatch"));
+    d.rewind_refused = true;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "live-prefix-rewind-refused"));
+    TEST_ASSERT(!trace_cache_memory_reusable(&d));
+    d.rewind_refused = false;
+    d.rewind_to = 9;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "live-prefix-rewind"));
+    TEST_ASSERT(trace_cache_memory_reusable(&d));
+
+    /* A real divergence stays a token mismatch. */
+    prompt.v[4] = 99;
+    trace_cache_capture(&d, &live, &prompt, 10, 4);
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "token-mismatch"));
+
+    /* Appended turn: the live tokens are a prefix of the prompt. */
+    prompt.len = 0;
+    for (int i = 0; i < 12; i++) ds4_tokens_push(&prompt, i);
+    trace_cache_capture(&d, &live, &prompt, 10, 10);
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "live-prefix-match"));
+    TEST_ASSERT(trace_cache_memory_reusable(&d));
+    ds4_tokens_free(&live);
+    ds4_tokens_free(&prompt);
 }
 
 static void test_client_socket_nonblocking_flag(void) {
@@ -23498,6 +23556,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_history_validation_handles_large_replays();
     test_model_metadata_clamps_completion_to_context();
     test_live_prefix_rewind_target();
+    test_trace_cache_miss_reason_labels();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
     test_shutdown_cancels_active_prefill_callback();

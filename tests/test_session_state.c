@@ -269,6 +269,123 @@ static void test_glm_spec_rollback(void) {
     munmap(model, MODEL_BYTES);
     g_ds4_shape = saved_shape;
 }
+
+static void snapshot_fill(ds4_session *s, float conv, float rec, float logit) {
+    for (int il = 0; il < 3; il++) {
+        assert(ds4_gpu_tensor_fill_f32(s->glm_graph.layer_kda_conv_state[il], conv, 64));
+        assert(ds4_gpu_tensor_fill_f32(s->glm_graph.layer_kda_recurrent_state[il], rec, 128));
+    }
+    assert(ds4_gpu_tensor_fill_f32(s->glm_graph.layer_indexer_tail_k[3], conv + rec, 8*POOL_DIM));
+    for (int i = 0; i < 16; i++) s->logits[i] = logit + (float)i;
+}
+
+static void snapshot_check(ds4_session *s, float conv, float rec, float logit) {
+    float state[8*POOL_DIM];
+    for (int il = 0; il < 3; il++) {
+        assert(ds4_gpu_tensor_read(s->glm_graph.layer_kda_conv_state[il], 0,
+                                   state, 64*sizeof(float)));
+        for (int j = 0; j < 64; j++) assert(state[j] == conv);
+        assert(ds4_gpu_tensor_read(s->glm_graph.layer_kda_recurrent_state[il], 0,
+                                   state, 128*sizeof(float)));
+        for (int j = 0; j < 128; j++) assert(state[j] == rec);
+    }
+    assert(ds4_gpu_tensor_read(s->glm_graph.layer_indexer_tail_k[3], 0,
+                               state, sizeof(state)));
+    for (int j = 0; j < 8*POOL_DIM; j++) assert(state[j] == conv + rec);
+    for (int i = 0; i < 16; i++) assert(s->logits[i] == logit + (float)i);
+}
+
+static void snapshot_generate(ds4_session *s, int n) {
+    for (int i = 0; i < n; i++) ds4_tokens_push(&s->checkpoint, 100 + i);
+    snapshot_fill(s, -1, -2, -50);
+}
+
+/* The GLM-5.3 prompt-boundary snapshot: a rewind to the end of the synced
+ * prompt brings back its recurrent state and logits and keeps the session
+ * valid, repeatably; every other rewind and every state replacement drops it,
+ * and tensor-parallel sessions never take one. */
+static void test_glm_prompt_snapshot(void) {
+    const ds4_shape saved_shape = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_GLM53;
+    g_ds4_shape.n_vocab = 16;
+    void *model = mmap(NULL, MODEL_BYTES, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(model != MAP_FAILED);
+    assert(ds4_gpu_init());
+    assert(ds4_gpu_set_model_map(model, MODEL_BYTES));
+    ds4_engine e = { .backend = DS4_BACKEND_METAL };
+    ds4_session *s = calloc(1, sizeof(*s));
+    assert(s);
+    s->engine = &e;
+    s->ctx_size = 1024;
+    s->logits = calloc(16, sizeof(float));
+    assert(s->logits);
+    ds4_glm_gpu_graph *g = &s->glm_graph;
+    g->glm53 = true;
+    g->layer_end = 3;
+    for (int il = 0; il < 3; il++) {
+        g->layer_kda_conv_state[il] = ds4_gpu_tensor_alloc(64*sizeof(float));
+        g->layer_kda_recurrent_state[il] = ds4_gpu_tensor_alloc(128*sizeof(float));
+        assert(g->layer_kda_conv_state[il] && g->layer_kda_recurrent_state[il]);
+    }
+    const uint64_t tail_bytes = 4 * POOL_DIM * sizeof(float);
+    g->layer_indexer_tail_k[3] = ds4_gpu_tensor_alloc(2 * tail_bytes);
+    assert(g->layer_indexer_tail_k[3]);
+    s->glm_graph_ready = true;
+    for (int i = 0; i < 10; i++) ds4_tokens_push(&s->checkpoint, i);
+    s->checkpoint_valid = true;
+
+    /* Tensor-parallel sessions keep the old behaviour: no snapshot. */
+    e.tp.active = true;
+    ds4_session_glm_boundary_capture(s);
+    assert(s->glm_boundary_pos == 0 && !s->glm_boundary_state);
+    e.tp.active = false;
+
+    snapshot_fill(s, 7, 11, 3);
+    ds4_session_glm_boundary_capture(s);
+    assert(s->glm_boundary_pos == 10 && s->glm_boundary_state);
+    /* Nothing generated yet: nothing to rewind to. */
+    assert(ds4_session_prompt_snapshot_pos(s) == -1);
+
+    /* Exact replay after one token, then a regenerate after many: each
+     * restores the prompt-end state and logits and keeps the session valid. */
+    const int generated[] = {1, 48, 2};
+    for (size_t k = 0; k < sizeof(generated) / sizeof(*generated); k++) {
+        snapshot_generate(s, generated[k]);
+        assert(ds4_session_prompt_snapshot_pos(s) == 10);
+        ds4_session_rewind(s, 10);
+        assert(s->checkpoint.len == 10 && s->checkpoint_valid);
+        assert(ds4_session_common_prefix(s, &s->checkpoint) == 10);
+        snapshot_check(s, 7, 11, 3);
+    }
+
+    /* A rewind past the boundary (no MTP cycle to undo) invalidates the
+     * session but keeps the snapshot of the untouched prefix. */
+    snapshot_generate(s, 5);
+    ds4_session_rewind(s, 12);
+    assert(!s->checkpoint_valid && s->glm_boundary_pos == 10);
+    assert(ds4_session_prompt_snapshot_pos(s) == -1);
+
+    /* A rewind below the boundary drops it: those rows will be rewritten. */
+    s->checkpoint.len = 15;
+    s->checkpoint_valid = true;
+    ds4_session_rewind(s, 9);
+    assert(!s->checkpoint_valid && s->glm_boundary_pos == 0);
+
+    /* Invalidate (and every other dense-cache reset) drops it. */
+    s->checkpoint.len = 10;
+    s->checkpoint_valid = true;
+    snapshot_fill(s, 7, 11, 3);
+    ds4_session_glm_boundary_capture(s);
+    assert(s->glm_boundary_pos == 10);
+    ds4_session_invalidate(s);
+    assert(s->glm_boundary_pos == 0 && ds4_session_prompt_snapshot_pos(s) == -1);
+
+    ds4_session_free(s);
+    ds4_gpu_cleanup();
+    munmap(model, MODEL_BYTES);
+    g_ds4_shape = saved_shape;
+}
 #endif
 
 int main(void) {
@@ -279,6 +396,7 @@ int main(void) {
 #ifndef DS4_NO_GPU
     test_glm_attention_budget();
     test_glm_spec_rollback();
+    test_glm_prompt_snapshot();
 #endif
     puts("session state tests: ok");
     return 0;

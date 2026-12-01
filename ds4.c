@@ -59450,6 +59450,16 @@ struct ds4_session {
     uint32_t glm_mtp_rollback_pos;
     uint32_t glm_mtp_rollback_dense_len;
     int glm_mtp_rollback_first_token;
+    /* GLM-5.3 prompt-boundary snapshot: the recurrent state (KDA conv and
+     * recurrent state plus the indexer tail), logits and dense cache length
+     * at the end of the last synced prompt.  The attention caches are
+     * position-indexed, so with this an exact replay or a regenerate can
+     * rewind the live session to that boundary.  pos 0 means none. */
+    ds4_gpu_tensor *glm_boundary_state;
+    float *glm_boundary_logits;
+    uint32_t glm_boundary_dense_len;
+    int glm_boundary_pos;
+    bool glm_boundary_disabled;
     int glm_spec_inside;
     uint32_t glm_mtp_min_pos;
     float *glm_mtp_hc;
@@ -60414,6 +60424,11 @@ static bool ds4_session_is_glm(const ds4_session *s) {
 #ifndef DS4_NO_GPU
 static void ds4_session_glm_reset_dense_cache(ds4_session *s) {
     if (!s) return;
+    /* Every path that replaces the session state (invalidate, a sync that
+     * restarts from zero, payload and shard restores, layer-slice reset)
+     * resets the dense cache here, so the prompt-boundary snapshot of the
+     * old state goes with it. */
+    s->glm_boundary_pos = 0;
     s->glm_dense_cache_len = 0;
     s->glm_mtp_have = 0;
     s->glm_mtp_rollback_valid = false;
@@ -70963,6 +70978,7 @@ void ds4_session_free(ds4_session *s) {
 #ifndef DS4_NO_GPU
     else {
         if (ds4_session_is_glm(s)) {
+            ds4_gpu_tensor_free(s->glm_boundary_state);
             glm_graph_free(&s->glm_graph);
         } else {
             metal_graph_free(&s->graph);
@@ -70981,6 +70997,7 @@ void ds4_session_free(ds4_session *s) {
     s->dflash_pending = NULL;
     free(s->glm_mtp_hc);
     free(s->glm_mtp_logits0);
+    free(s->glm_boundary_logits);
 #endif
     free(s->mtp_logits);
 #ifndef DS4_NO_GPU
@@ -71654,6 +71671,66 @@ static bool ds4_session_glm_mtp_rewind(ds4_session *s, int pos) {
     s->glm_mtp_rollback_valid = false;
     s->glm_mtp_have = 0;
     return ok;
+}
+
+/* Snapshot the GLM-5.3 state at the end of a successful prompt sync.  Only the
+ * recurrent part is copied (glm53_graph_copy_spec_state_to: KDA conv/recurrent
+ * state and the indexer tail ring, ~146 MiB, independent of context length);
+ * the attention caches are position-indexed and survive a rewind by
+ * truncation.  Tensor-parallel and distributed sessions keep the old behaviour:
+ * their peer would need the same snapshot. */
+static void ds4_session_glm_boundary_capture(ds4_session *s) {
+    s->glm_boundary_pos = 0;
+    if (s->glm_boundary_disabled || !s->glm_graph_ready ||
+        !s->glm_graph.glm53 || s->distributed || s->engine->tp.active ||
+        !s->checkpoint_valid || s->checkpoint.len <= 0 || !s->logits) {
+        return;
+    }
+    ds4_glm_gpu_graph *g = &s->glm_graph;
+    if (!s->glm_boundary_state) {
+        const uint64_t bytes = glm53_graph_spec_state_bytes(g);
+        s->glm_boundary_state = bytes ? ds4_gpu_tensor_alloc(bytes) : NULL;
+        s->glm_boundary_logits = malloc((size_t)DS4_N_VOCAB * sizeof(float));
+        if (!s->glm_boundary_state || !s->glm_boundary_logits) {
+            ds4_gpu_tensor_free(s->glm_boundary_state);
+            free(s->glm_boundary_logits);
+            s->glm_boundary_state = NULL;
+            s->glm_boundary_logits = NULL;
+            s->glm_boundary_disabled = true;
+            fprintf(stderr, "ds4: glm prompt snapshot: allocation of %.1f MiB failed; "
+                            "exact replays will re-prefill\n",
+                    (double)bytes / (1024.0 * 1024.0));
+            return;
+        }
+        fprintf(stderr, "ds4: glm prompt snapshot: allocated %.1f MiB\n",
+                (double)bytes / (1024.0 * 1024.0));
+    }
+    const double t0 = now_sec();
+    if (!glm53_graph_copy_spec_state_to(g, s->glm_boundary_state, true)) return;
+    memcpy(s->glm_boundary_logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    s->glm_boundary_dense_len = s->glm_dense_cache_len;
+    s->glm_boundary_pos = s->checkpoint.len;
+    fprintf(stderr, "ds4: glm prompt snapshot saved pos=%d %.2f ms\n",
+            s->glm_boundary_pos, (now_sec() - t0) * 1000.0);
+}
+
+/* Put the live state back to the prompt boundary.  The caller truncates the
+ * checkpoint to pos; the snapshot stays valid for a later replay. */
+static bool ds4_session_glm_boundary_restore(ds4_session *s, int pos) {
+    if (s->glm_boundary_pos <= 0 || pos != s->glm_boundary_pos ||
+        !s->glm_boundary_state || !s->glm_graph.glm53) {
+        return false;
+    }
+    const double t0 = now_sec();
+    if (!glm53_graph_copy_spec_state_to(&s->glm_graph, s->glm_boundary_state, false)) {
+        s->glm_boundary_pos = 0;
+        return false;
+    }
+    memcpy(s->logits, s->glm_boundary_logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    s->glm_dense_cache_len = s->glm_boundary_dense_len;
+    fprintf(stderr, "ds4: glm prompt snapshot restored pos=%d from %d %.2f ms\n",
+            pos, s->checkpoint.len, (now_sec() - t0) * 1000.0);
+    return true;
 }
 
 #include "ds4_dflash_glm.inc"
@@ -72360,6 +72437,16 @@ static bool ds4_session_store_vision_identities(ds4_session *s) {
  * once its matching prefill completes, surfacing worker-side failures
  * here instead of as a gate timeout mid-decode. */
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
+#ifndef DS4_NO_GPU
+    /* A sync of exactly the snapshotted prompt (the replay after a restore)
+     * evaluates nothing and keeps the snapshot; any other sync replaces it. */
+    if (s && !(prompt && s->glm_boundary_pos > 0 && s->checkpoint_valid &&
+               prompt->len == s->glm_boundary_pos &&
+               prompt->len == s->checkpoint.len &&
+               ds4_tokens_starts_with(prompt, &s->checkpoint))) {
+        s->glm_boundary_pos = 0;
+    }
+#endif
     if (s && !ds4_session_vision_prefix_matches(
                      s, s->sync_images, s->sync_image_count)) {
         ds4_session_invalidate(s);
@@ -72436,6 +72523,11 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         snprintf(err, errlen, "unable to retain image prompt identity");
         return 1;
     }
+#ifndef DS4_NO_GPU
+    if (rc == 0 && s->glm_boundary_pos == 0 && s->checkpoint.len == prompt->len) {
+        ds4_session_glm_boundary_capture(s);
+    }
+#endif
     return rc;
 }
 
@@ -81774,8 +81866,12 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     }
     bool state_ok = false;
 #ifndef DS4_NO_GPU
+    /* Rows below the prompt boundary are about to be rewritten. */
+    if (pos < s->glm_boundary_pos) s->glm_boundary_pos = 0;
     if (s->checkpoint_valid && ds4_session_is_glm(s)) {
-        state_ok = !s->glm_graph.glm53 || ds4_session_glm_mtp_rewind(s, pos);
+        state_ok = !s->glm_graph.glm53 ||
+                   ds4_session_glm_boundary_restore(s, pos) ||
+                   ds4_session_glm_mtp_rewind(s, pos);
     }
 #endif
     s->checkpoint.len = pos;
@@ -81796,6 +81892,20 @@ void ds4_session_rewind(ds4_session *s, int pos) {
 
 int ds4_session_pos(ds4_session *s) {
     return s->checkpoint.len;
+}
+
+/* Position a ds4_session_rewind() can return to with its logits restored, or
+ * -1.  Only GLM-5.3 sessions keep such a prompt-boundary snapshot. */
+int ds4_session_prompt_snapshot_pos(ds4_session *s) {
+#ifndef DS4_NO_GPU
+    if (s && s->checkpoint_valid && s->glm_boundary_pos > 0 &&
+        s->glm_boundary_pos < s->checkpoint.len) {
+        return s->glm_boundary_pos;
+    }
+#else
+    (void)s;
+#endif
+    return -1;
 }
 
 int ds4_session_ctx(ds4_session *s) {
