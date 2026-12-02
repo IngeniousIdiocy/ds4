@@ -11812,6 +11812,8 @@ typedef struct {
     int common;
     int rewind_to;
     bool rewind_refused;
+    int snapshot_continue;
+    bool snapshot_refused;
     int start;
     int count;
     int live_id[TRACE_CACHE_WINDOW];
@@ -11858,6 +11860,10 @@ static const char *trace_cache_miss_reason(const trace_cache_diag *d) {
     /* The prompt is a prefix of the live state, but the backend could not
      * step its state back to it (GLM-5.3 without a prompt snapshot). */
     if (d->rewind_refused) return "live-prefix-rewind-refused";
+    /* The prompt keeps the previous prompt and diverges after it: served from
+     * the prompt snapshot plus the new suffix, or refused on image identity. */
+    if (d->snapshot_continue > 0) return "prompt-snapshot-continue";
+    if (d->snapshot_refused) return "prompt-snapshot-refused";
     if (d->common != d->old_pos) return "token-mismatch";
     if (d->prompt_len < d->old_pos) return "incoming-prompt-shorter-than-live-checkpoint";
     return "live-prefix-match";
@@ -11978,7 +11984,24 @@ static int live_prefix_rewind_target(bool backend_can_rewind, int snapshot_pos,
                                      int old_pos, int prompt_len, int common) {
     if (!backend_can_rewind || prompt_len <= 1 || prompt_len >= old_pos) return -1;
     if (common != prompt_len) return -1;
-    return snapshot_pos == prompt_len ? prompt_len : prompt_len - 1;
+    if (snapshot_pos == prompt_len) return prompt_len;
+    /* A snapshot inside the prompt serves it (snapshot_continue_target); a
+     * rewind one short of the prompt would fail on GLM-5.3 and discard it. */
+    if (snapshot_pos > 0 && snapshot_pos < prompt_len) return -1;
+    return prompt_len - 1;
+}
+
+/* Where to return a live session that diverges from the incoming prompt
+ * after the end of the previous prompt: the prompt snapshot, if the request
+ * keeps that whole prompt, the live state went past it, and the request is
+ * neither its exact replay (live_prefix_rewind_target) nor an extension of
+ * the whole live state (plain live reuse).  -1 otherwise. */
+static int snapshot_continue_target(int snapshot_pos, int old_pos,
+                                    int prompt_len, int common) {
+    if (snapshot_pos <= 0 || old_pos <= snapshot_pos ||
+        prompt_len <= snapshot_pos || common < snapshot_pos) return -1;
+    if (common == old_pos && prompt_len >= old_pos) return -1;
+    return snapshot_pos;
 }
 
 static void trace_time(FILE *fp) {
@@ -12503,9 +12526,11 @@ static int server_multimodal_resume_pos(ds4_session *session,
     if (!session || !prompt) return 0;
     const int live = ds4_session_pos(session);
     const int common = ds4_session_common_prefix(session, prompt);
+    /* The checkpoint's images must open the request's; new images may follow
+     * the frontier (an appended turn, or the suffix after a prompt snapshot). */
     return server_multimodal_resume_frontier(
         live, common, prompt->len,
-        ds4_session_vision_state_matches(session, images, image_count));
+        ds4_session_vision_prefix_state_matches(session, images, image_count));
 }
 
 static int server_session_sync_multimodal(server *s, server_slot *slot,
@@ -13646,6 +13671,32 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    const int snapshot_to = cached == 0 ?
+        snapshot_continue_target(snapshot_pos, old_pos, j->req.prompt.len, common) : -1;
+    if (snapshot_to > 0) {
+        /* The request keeps the whole previous prompt but not what was
+         * generated after it (a client that drops the reasoning or
+         * re-serializes the tool call).  Return to the prompt snapshot and
+         * prefill only the new suffix.  Image identities are checked against
+         * the restored frontier: new images may follow it. */
+        pthread_mutex_lock(&s->inference_mu);
+        ds4_session_rewind(slot->session, snapshot_to);
+        const bool snapshot_valid =
+            ds4_session_common_prefix(slot->session, &j->req.prompt) == snapshot_to &&
+            ds4_session_vision_prefix_state_matches(slot->session, j->req.images,
+                                                    j->req.image_count);
+        pthread_mutex_unlock(&s->inference_mu);
+        if (snapshot_valid) {
+            cached = snapshot_to;
+            cache_source = "memory-snapshot";
+            cache_diag.snapshot_continue = snapshot_to;
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: restored GLM prompt snapshot at %d (live %d, common %d); prefilling %d new tokens",
+                       snapshot_to, old_pos, common, j->req.prompt.len - snapshot_to);
+        } else {
+            cache_diag.snapshot_refused = true;
+        }
+    }
     if (cached == 0 && old_pos > 0) {
         server_log(DS4_LOG_WARNING,
                    "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
@@ -13859,6 +13910,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * in the next request, so this is the last position that can serve as a
      * client-reproducible disk cache key for this slot. */
     slot->last_prompt_tokens = ds4_session_pos(slot->session);
+    /* Only here, after the whole prompt: scheduling slices and the cold-store
+     * prefix are syncs of part of it and must not move the snapshot. */
+    pthread_mutex_lock(&s->inference_mu);
+    ds4_session_save_prompt_snapshot(slot->session);
+    pthread_mutex_unlock(&s->inference_mu);
     /* Once a non-live request wins, old protocol live bindings are stale. Keep
      * a binding only when this request explicitly continued from it. */
     if (!responses_live_continuation) responses_live_clear(s, slot);
@@ -21534,13 +21590,38 @@ static void test_live_prefix_rewind_target(void) {
      * reevaluate (exact replay after one token, regenerate after many). */
     TEST_ASSERT(live_prefix_rewind_target(true, 996, 997, 996, 996) == 996);
     TEST_ASSERT(live_prefix_rewind_target(true, 1004, 1052, 1004, 1004) == 1004);
-    /* A snapshot anywhere else does not change the target. */
-    TEST_ASSERT(live_prefix_rewind_target(true, 990, 997, 996, 996) == 995);
+    /* A snapshot inside the prompt leaves it to snapshot_continue_target
+     * (a rewind one short would fail and discard the snapshot); one past the
+     * prompt does not change the target. */
+    TEST_ASSERT(live_prefix_rewind_target(true, 990, 997, 996, 996) == -1);
     TEST_ASSERT(live_prefix_rewind_target(true, 996, 997, 995, 995) == 994);
     /* Nor does it make an edited or non-rewinding case rewind. */
     TEST_ASSERT(live_prefix_rewind_target(true, 996, 997, 996, 990) == -1);
     TEST_ASSERT(live_prefix_rewind_target(false, 996, 997, 996, 996) == -1);
     TEST_ASSERT(live_prefix_rewind_target(true, 996, 996, 996, 996) == -1);
+}
+
+static void test_snapshot_continue_target(void) {
+    /* Agent loop: the client drops the reasoning or re-serializes the tool
+     * call, so the prompt keeps the previous prompt (P=19948) and diverges
+     * right after it, or later inside the generated part. */
+    TEST_ASSERT(snapshot_continue_target(19948, 28480, 20413, 19948) == 19948);
+    TEST_ASSERT(snapshot_continue_target(19948, 28480, 20413, 20100) == 19948);
+    /* The prompt is a strict prefix of the live state but longer than P. */
+    TEST_ASSERT(snapshot_continue_target(996, 1052, 1010, 1010) == 996);
+    /* Exact replay is the rewind path's (common == prompt_len == P). */
+    TEST_ASSERT(snapshot_continue_target(996, 997, 996, 996) == -1);
+    /* Append: the whole live state is a prefix, no rewind at all. */
+    TEST_ASSERT(snapshot_continue_target(996, 997, 1007, 997) == -1);
+    /* Divergence before P stays a miss. */
+    TEST_ASSERT(snapshot_continue_target(19948, 28480, 20413, 19947) == -1);
+    TEST_ASSERT(snapshot_continue_target(19948, 28480, 20413, 3) == -1);
+    /* No snapshot (other models, tensor parallelism: -1 from
+     * ds4_session_prompt_snapshot_pos), or the live state never went past it. */
+    TEST_ASSERT(snapshot_continue_target(-1, 28480, 20413, 19948) == -1);
+    TEST_ASSERT(snapshot_continue_target(19948, 19948, 20413, 19948) == -1);
+    /* A prompt that ends at or before P. */
+    TEST_ASSERT(snapshot_continue_target(19948, 28480, 19000, 19000) == -1);
 }
 
 static void test_trace_cache_miss_reason_labels(void) {
@@ -21562,6 +21643,16 @@ static void test_trace_cache_miss_reason_labels(void) {
     d.rewind_to = 9;
     TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "live-prefix-rewind"));
     TEST_ASSERT(trace_cache_memory_reusable(&d));
+
+    /* Divergence after the previous prompt, served from its snapshot. */
+    prompt.v[8] = 99;
+    trace_cache_capture(&d, &live, &prompt, 10, 8);
+    d.snapshot_continue = 8;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "prompt-snapshot-continue"));
+    d.snapshot_continue = 0;
+    d.snapshot_refused = true;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "prompt-snapshot-refused"));
+    prompt.v[8] = 8;
 
     /* A real divergence stays a token mismatch. */
     prompt.v[4] = 99;
@@ -23556,6 +23647,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_history_validation_handles_large_replays();
     test_model_metadata_clamps_completion_to_context();
     test_live_prefix_rewind_target();
+    test_snapshot_continue_target();
     test_trace_cache_miss_reason_labels();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();

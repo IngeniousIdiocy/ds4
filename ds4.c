@@ -72433,7 +72433,8 @@ static bool ds4_session_store_vision_identities(ds4_session *s) {
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
 #ifndef DS4_NO_GPU
     /* A sync of exactly the snapshotted prompt (the replay after a restore)
-     * evaluates nothing and keeps the snapshot; any other sync replaces it. */
+     * evaluates nothing and keeps the snapshot; any other sync drops it until
+     * the caller saves the next one with ds4_session_save_prompt_snapshot(). */
     if (s && !(prompt && s->glm_boundary_pos > 0 && s->checkpoint_valid &&
                prompt->len == s->glm_boundary_pos &&
                prompt->len == s->checkpoint.len &&
@@ -72517,12 +72518,21 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         snprintf(err, errlen, "unable to retain image prompt identity");
         return 1;
     }
-#ifndef DS4_NO_GPU
-    if (rc == 0 && s->glm_boundary_pos == 0 && s->checkpoint.len == prompt->len) {
-        ds4_session_glm_boundary_capture(s);
-    }
-#endif
     return rc;
+}
+
+/* The caller has synced a complete prompt (not a scheduling slice of one):
+ * remember its end as the prompt-boundary snapshot.  A sync replaces any
+ * older snapshot on entry, so the snapshot can only ever sit at the end of the
+ * last complete prompt. */
+void ds4_session_save_prompt_snapshot(ds4_session *s) {
+#ifndef DS4_NO_GPU
+    if (!s || !s->checkpoint_valid || s->checkpoint.len <= 0) return;
+    if (s->glm_boundary_pos == s->checkpoint.len) return;
+    ds4_session_glm_boundary_capture(s);
+#else
+    (void)s;
+#endif
 }
 
 int ds4_session_sync_multimodal(

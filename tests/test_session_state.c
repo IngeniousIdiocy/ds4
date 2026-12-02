@@ -372,6 +372,41 @@ static void test_glm_prompt_snapshot(void) {
     ds4_session_rewind(s, 9);
     assert(!s->checkpoint_valid && s->glm_boundary_pos == 0);
 
+    /* Agent loop: restore, then continue with a different suffix.  The
+     * session is valid at the boundary, a prompt that keeps those tokens
+     * extends it, evaluating the suffix does not move the snapshot, and only
+     * an explicit save after the whole prompt does. */
+    s->checkpoint.len = 10;
+    s->checkpoint_valid = true;
+    snapshot_fill(s, 7, 11, 3);
+    ds4_session_save_prompt_snapshot(s);
+    assert(s->glm_boundary_pos == 10);
+    snapshot_generate(s, 30);
+    assert(ds4_session_prompt_snapshot_pos(s) == 10);
+    ds4_session_rewind(s, 10);
+    assert(s->checkpoint_valid && s->checkpoint.len == 10);
+    snapshot_check(s, 7, 11, 3);
+    ds4_tokens next = {0};
+    for (int i = 0; i < 10; i++) ds4_tokens_push(&next, i);
+    for (int i = 0; i < 6; i++) ds4_tokens_push(&next, 200 + i);
+    assert(ds4_session_common_prefix(s, &next) == 10);
+    for (int i = 10; i < next.len; i++) ds4_tokens_push(&s->checkpoint, next.v[i]);
+    snapshot_fill(s, 5, 6, 9);
+    assert(s->glm_boundary_pos == 10);
+    ds4_session_save_prompt_snapshot(s);
+    assert(s->glm_boundary_pos == 16);
+    snapshot_generate(s, 3);
+    ds4_session_rewind(s, 16);
+    assert(s->checkpoint_valid && s->checkpoint.len == 16);
+    snapshot_check(s, 5, 6, 9);
+    /* A save at the same frontier (the replay after a restore) is a no-op. */
+    snapshot_fill(s, -3, -4, -5);
+    ds4_session_save_prompt_snapshot(s);
+    snapshot_generate(s, 2);
+    ds4_session_rewind(s, 16);
+    snapshot_check(s, 5, 6, 9);
+    ds4_tokens_free(&next);
+
     /* Invalidate (and every other dense-cache reset) drops it. */
     s->checkpoint.len = 10;
     s->checkpoint_valid = true;

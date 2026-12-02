@@ -664,6 +664,9 @@ void ds4_session_rewind(ds4_session *s, int pos);
 /* The end of the last synced prompt when a rewind there restores its exact
  * state and logits (GLM-5.3 prompt-boundary snapshot), else -1. */
 int ds4_session_prompt_snapshot_pos(ds4_session *s);
+/* Call after syncing a complete prompt: saves the GLM-5.3 prompt-boundary
+ * snapshot there (no-op on other models and under tensor parallelism). */
+void ds4_session_save_prompt_snapshot(ds4_session *s);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);
