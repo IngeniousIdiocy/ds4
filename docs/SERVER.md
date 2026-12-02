@@ -150,12 +150,17 @@ prefills the new suffix. With multiple slots, each slot has its own live state;
 disk is the additional persistence layer, not the only way to retain sessions.
 
 On GLM-5.3 the server also keeps, in memory, a snapshot of the model's
-recurrent state at the end of each prompt, so resending the same prompt or
-regenerating the reply reuses the whole prompt, with or without a disk cache.
+recurrent state at the end of each prompt. Resending the same prompt or
+regenerating the reply reuses the whole prompt, also after a reply that was
+cut off while still reasoning. A request that keeps the whole previous prompt
+but changes what followed it, such as an agent loop that drops the reasoning
+before appending the tool result, restores the snapshot and prefills only the
+new tokens. None of this needs a disk cache.
 The snapshot costs about 146 MiB per session regardless of context length, so
-`--batched-session N` costs N times that. Editing an earlier message is still
-a full prefill unless the disk KV cache holds a checkpoint before the edit.
-Tensor-parallel and pipeline servers do not take the snapshot.
+`--batched-session N` costs N times that. Editing an earlier message, inside
+the previous prompt, is still a full prefill unless the disk KV cache holds a
+checkpoint before the edit. Tensor-parallel and pipeline servers do not take
+the snapshot.
 
 TP cache loading rebuilds the saved token prefix on both ranks. It is not an
 instantaneous restoration of both GPUs. Pipeline loading redistributes the

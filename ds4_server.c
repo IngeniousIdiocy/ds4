@@ -11814,6 +11814,7 @@ typedef struct {
     bool rewind_refused;
     int snapshot_continue;
     bool snapshot_refused;
+    bool vision_mismatch;
     int start;
     int count;
     int live_id[TRACE_CACHE_WINDOW];
@@ -11864,6 +11865,9 @@ static const char *trace_cache_miss_reason(const trace_cache_diag *d) {
      * the prompt snapshot plus the new suffix, or refused on image identity. */
     if (d->snapshot_continue > 0) return "prompt-snapshot-continue";
     if (d->snapshot_refused) return "prompt-snapshot-refused";
+    /* The tokens allowed a replay or an append; the images did not. */
+    if (d->vision_mismatch &&
+        (d->common == d->old_pos || d->common == d->prompt_len)) return "vision-mismatch";
     if (d->common != d->old_pos) return "token-mismatch";
     if (d->prompt_len < d->old_pos) return "incoming-prompt-shorter-than-live-checkpoint";
     return "live-prefix-match";
@@ -13547,6 +13551,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     trace_cache_diag cache_diag = {0};
     trace_cache_capture(&cache_diag, ds4_session_tokens(slot->session),
                         &j->req.prompt, old_pos, common);
+    cache_diag.vision_mismatch = !live_vision_prefix_match;
     ds4_tokens effective_prompt = {0};
     const ds4_tokens *prompt_for_sync = &j->req.prompt;
     const bool responses_protocol = j->req.api == API_RESPONSES;
@@ -21654,10 +21659,18 @@ static void test_trace_cache_miss_reason_labels(void) {
     TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "prompt-snapshot-refused"));
     prompt.v[8] = 8;
 
-    /* A real divergence stays a token mismatch. */
+    /* A real divergence stays a token mismatch, even with other images. */
     prompt.v[4] = 99;
     trace_cache_capture(&d, &live, &prompt, 10, 4);
     TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "token-mismatch"));
+    d.vision_mismatch = true;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "token-mismatch"));
+    prompt.v[4] = 4;
+
+    /* Same tokens, different images: replay and append miss on vision. */
+    trace_cache_capture(&d, &live, &prompt, 10, 9);
+    d.vision_mismatch = true;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "vision-mismatch"));
 
     /* Appended turn: the live tokens are a prefix of the prompt. */
     prompt.len = 0;
@@ -21665,6 +21678,8 @@ static void test_trace_cache_miss_reason_labels(void) {
     trace_cache_capture(&d, &live, &prompt, 10, 10);
     TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "live-prefix-match"));
     TEST_ASSERT(trace_cache_memory_reusable(&d));
+    d.vision_mismatch = true;
+    TEST_ASSERT(!strcmp(trace_cache_miss_reason(&d), "vision-mismatch"));
     ds4_tokens_free(&live);
     ds4_tokens_free(&prompt);
 }
