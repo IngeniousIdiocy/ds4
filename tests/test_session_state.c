@@ -407,6 +407,28 @@ static void test_glm_prompt_snapshot(void) {
     snapshot_check(s, 5, 6, 9);
     ds4_tokens_free(&next);
 
+    /* A sync keeps the snapshot only when it extends the live checkpoint
+     * from at or past it: the replay, or text appended after a turn (a
+     * closing </think> after a reply cut mid-reasoning). */
+    s->checkpoint.len = 16;
+    s->checkpoint_valid = true;
+    ds4_tokens sync = {0};
+    for (int i = 0; i < 16; i++) ds4_tokens_push(&sync, s->checkpoint.v[i]);
+    assert(ds4_session_sync_keeps_prompt_snapshot(s, &sync));
+    snapshot_generate(s, 4);
+    ds4_tokens_copy(&sync, &s->checkpoint);
+    ds4_tokens_push(&sync, 7);
+    assert(ds4_session_sync_keeps_prompt_snapshot(s, &sync));
+    sync.len = 18;
+    assert(!ds4_session_sync_keeps_prompt_snapshot(s, &sync));
+    ds4_tokens_copy(&sync, &s->checkpoint);
+    sync.v[17] = 999;
+    assert(!ds4_session_sync_keeps_prompt_snapshot(s, &sync));
+    ds4_tokens_copy(&sync, &s->checkpoint);
+    s->checkpoint_valid = false;
+    assert(!ds4_session_sync_keeps_prompt_snapshot(s, &sync));
+    ds4_tokens_free(&sync);
+
     /* Invalidate (and every other dense-cache reset) drops it. */
     s->checkpoint.len = 10;
     s->checkpoint_valid = true;

@@ -72430,15 +72430,24 @@ static bool ds4_session_store_vision_identities(ds4_session *s) {
  * graph sequence and the per-layer gates pair up.  The worker acks a sync
  * once its matching prefill completes, surfacing worker-side failures
  * here instead of as a gate timeout mid-decode. */
+#ifndef DS4_NO_GPU
+/* A sync that only extends the live checkpoint from at or past the snapshot
+ * (the replay after a restore, or text the caller appends after a turn, such
+ * as a closing </think>) writes nothing below it and keeps the snapshot; any
+ * other sync drops it until the caller saves the next one with
+ * ds4_session_save_prompt_snapshot(). */
+static bool ds4_session_sync_keeps_prompt_snapshot(const ds4_session *s,
+                                                   const ds4_tokens *prompt) {
+    return prompt && s->glm_boundary_pos > 0 && s->checkpoint_valid &&
+           s->checkpoint.len >= s->glm_boundary_pos &&
+           prompt->len >= s->checkpoint.len &&
+           ds4_tokens_starts_with(prompt, &s->checkpoint);
+}
+#endif
+
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
 #ifndef DS4_NO_GPU
-    /* A sync of exactly the snapshotted prompt (the replay after a restore)
-     * evaluates nothing and keeps the snapshot; any other sync drops it until
-     * the caller saves the next one with ds4_session_save_prompt_snapshot(). */
-    if (s && !(prompt && s->glm_boundary_pos > 0 && s->checkpoint_valid &&
-               prompt->len == s->glm_boundary_pos &&
-               prompt->len == s->checkpoint.len &&
-               ds4_tokens_starts_with(prompt, &s->checkpoint))) {
+    if (s && !ds4_session_sync_keeps_prompt_snapshot(s, prompt)) {
         s->glm_boundary_pos = 0;
     }
 #endif
@@ -72522,9 +72531,10 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
 }
 
 /* The caller has synced a complete prompt (not a scheduling slice of one):
- * remember its end as the prompt-boundary snapshot.  A sync replaces any
- * older snapshot on entry, so the snapshot can only ever sit at the end of the
- * last complete prompt. */
+ * remember its end as the prompt-boundary snapshot.  It replaces the older
+ * one, and a sync that does not just extend the live checkpoint drops it on
+ * entry, so the snapshot can only ever sit at the end of the last complete
+ * prompt. */
 void ds4_session_save_prompt_snapshot(ds4_session *s) {
 #ifndef DS4_NO_GPU
     if (!s || !s->checkpoint_valid || s->checkpoint.len <= 0) return;
